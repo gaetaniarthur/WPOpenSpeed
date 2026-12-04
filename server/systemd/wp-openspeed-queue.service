@@ -1,0 +1,6 @@
+[Unit]
+Description=WP OpenSpeed: serve full-refresh requests made in WordPress
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wp-openspeed-preload if-requested
+Nice=10

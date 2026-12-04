@@ -1,5 +1,5 @@
 [Unit]
-Description=WP Speed Open: full cache refresh every 8 hours
+Description=WP OpenSpeed: full cache refresh every 8 hours
 [Timer]
 OnBootSec=3min
 OnUnitActiveSec=8h

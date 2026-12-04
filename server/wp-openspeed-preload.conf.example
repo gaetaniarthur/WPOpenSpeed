@@ -1,8 +1,8 @@
-# /etc/wp-speed-open/preload.conf (shell syntax). See server/bin/wp-speed-open-preload for every option.
+# /etc/wp-openspeed/preload.conf (shell syntax). See server/bin/wp-openspeed-preload for every option.
 SITE_URL=https://example.com
-QUEUE_DIR=/var/www/html/wp-content/uploads/wp-speed-open
+QUEUE_DIR=/var/www/html/wp-content/uploads/wp-openspeed
 ORIGIN=http://127.0.0.1
-SECRET_FILE=/etc/wp-speed-open/refresh-secret
+SECRET_FILE=/etc/wp-openspeed/refresh-secret
 # Docker: nginx only on the Docker network, so the requests run inside the nginx container (it needs curl).
 #DOCKER_CONTAINER=my-site-nginx-1
 #ORIGIN=http://127.0.0.1

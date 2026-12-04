@@ -1,4 +1,4 @@
-=== WP Speed Open ===
+=== WP OpenSpeed ===
 Contributors: (add your WordPress.org username)
 Tags: performance, cache, nginx, lazy load, delay javascript
 Requires at least: 6.5
@@ -12,7 +12,7 @@ Front-end performance with no public endpoints: delay JavaScript, lazy load, LCP
 
 == Description ==
 
-WP Speed Open makes WordPress pages faster without adding attack surface:
+WP OpenSpeed makes WordPress pages faster without adding attack surface:
 
 * **Delay JavaScript** until the first visitor interaction (keyboard, mouse, touch, scroll). Scripts keep their order, run once, and code that waits for DOMContentLoaded, load or jQuery ready still runs. Tag managers run last.
 * **Lazy load** images, iframes and inline backgrounds with native browser features. The first two images, hidden iframes and your exclusions load normally.
@@ -29,14 +29,14 @@ Translations: English and Brazilian Portuguese included.
 == Installation ==
 
 1. Upload the plugin folder to /wp-content/plugins/ and activate it. The HTML optimizations start right away.
-2. Optional, for the page cache: follow the server guide in the project README (nginx include files, the secret generator and the preload timer), then add WPSO_REFRESH_SECRET to wp-config.php.
-3. Open the WP Speed Open menu: the "Server setup" card shows what is working.
+2. Optional, for the page cache: follow the server guide in the project README (nginx include files, the secret generator and the preload timer), then add OPENSPEED_REFRESH_SECRET to wp-config.php.
+3. Open the WP OpenSpeed menu: the "Server setup" card shows what is working.
 
 == Frequently Asked Questions ==
 
 = A script stopped working after activation =
 
-Add part of its address or code to "Never delay these scripts" and purge the cache. A single script can also opt out with the attribute data-wpso-nodelay.
+Add part of its address or code to "Never delay these scripts" and purge the cache. A single script can also opt out with the attribute data-openspeed-nodelay.
 
 = Does it work with Apache or without nginx? =
 
@@ -44,7 +44,7 @@ The HTML optimizations do. The page cache panel needs nginx with the provided co
 
 = Where are the settings stored? =
 
-In one autoloaded option, wpso_options. Uninstalling the plugin removes it and the request folder.
+In one autoloaded option, openspeed_options. Uninstalling the plugin removes it and the request folder.
 
 == Changelog ==
 

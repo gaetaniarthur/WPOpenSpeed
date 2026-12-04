@@ -14,14 +14,14 @@ docker compose up -d --wait db >/dev/null
 docker compose up -d tools >/dev/null
 for _ in $(seq 60); do docker compose exec -T tools sh -c 'command -v bash && command -v curl && command -v flock' >/dev/null 2>&1 && break; sleep 2; done
 # The project's own secret generator writes the nginx map and the secret file.
-docker compose exec -T tools bash /opt/wpso/bin/wp-speed-open-secret --nginx-dir /etc/wp-speed-open --secret-file /etc/wp-speed-open/refresh-secret >/dev/null
-cp ../server/nginx/wp-speed-open-*.conf .nginx/
+docker compose exec -T tools bash /opt/openspeed/bin/wp-openspeed-secret --nginx-dir /etc/wp-openspeed --secret-file /etc/wp-openspeed/refresh-secret >/dev/null
+cp ../server/nginx/wp-openspeed-*.conf .nginx/
 cp .secret/refresh-secret.map .nginx/refresh-secret.map
 docker compose up -d --wait wordpress nginx cli >/dev/null
 for _ in $(seq 60); do docker compose exec -T cli test -f /var/www/html/wp-config.php && break; sleep 2; done
 wp() { docker compose exec -T cli wp "$@"; }
 if ! wp core is-installed >/dev/null 2>&1; then
-  wp core install --url=http://localhost:8090 --title="WP Speed Open lab" --admin_user=admin --admin_password="$LAB_ADMIN" \
+  wp core install --url=http://localhost:8090 --title="WP OpenSpeed lab" --admin_user=admin --admin_password="$LAB_ADMIN" \
     --admin_email=admin@example.test --skip-email >/dev/null
   wp rewrite structure '/%postname%/' >/dev/null
   IMG='<img src="/wp-includes/images/w-logo-blue.png" alt="">'
@@ -30,7 +30,7 @@ if ! wp core is-installed >/dev/null 2>&1; then
   wp post create --post_type=page --post_status=publish --post_title="Sample" --post_name=sample --post_content="$BODY" >/dev/null
   wp post create --post_type=post --post_status=publish --post_title="Hello post" --post_name=hello-post --post_content="<p>first version</p>" >/dev/null
 fi
-wp plugin activate wp-speed-open >/dev/null
-wp config set WPSO_REFRESH_SECRET "$(tr -d '\r\n' < .secret/refresh-secret)" >/dev/null
-wp config set WPSO_REFRESH_BASE http://nginx >/dev/null
+wp plugin activate wp-openspeed >/dev/null
+wp config set OPENSPEED_REFRESH_SECRET "$(tr -d '\r\n' < .secret/refresh-secret)" >/dev/null
+wp config set OPENSPEED_REFRESH_BASE http://nginx >/dev/null
 echo "lab up: http://localhost:8090 (admin; password in tests/.env)"

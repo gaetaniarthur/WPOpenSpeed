@@ -1,15 +1,15 @@
 <?php
 /**
- * WP Speed Open core: HTML optimizations for anonymous visitors and page-cache refresh requests.
+ * WP OpenSpeed core: HTML optimizations for anonymous visitors and page-cache refresh requests.
  *
  * Runs on every front-end request, so it stays small: one autoloaded option, no database query of its own, and the
  * output buffer only for anonymous GET page views.
  */
 defined('ABSPATH') || exit;
 
-final class WPSO {
-    const OPTION = 'wpso_options';
-    const QUEUE_DIR = 'wp-speed-open';   // inside wp-content/uploads; deny it in nginx (see server/nginx)
+final class OpenSpeed {
+    const OPTION = 'openspeed_options';
+    const QUEUE_DIR = 'wp-openspeed';   // inside wp-content/uploads; deny it in nginx (see server/nginx)
 
     /**
      * Scripts that must not be delayed (plain substring, or a regular expression delimited by #). These defaults keep
@@ -92,15 +92,15 @@ final class WPSO {
 
     public static function maybe_buffer() {
         // Preview: an administrator sees the optimized page as a visitor does (never cached: it has a query string).
-        $preview = isset($_GET['wpso-preview']) && current_user_can('manage_options'); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-        if ((defined('WPSO_DISABLE') && WPSO_DISABLE) || is_admin() || (is_user_logged_in() && !$preview)
+        $preview = isset($_GET['openspeed-preview']) && current_user_can('manage_options'); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        if ((defined('OPENSPEED_DISABLE') && OPENSPEED_DISABLE) || is_admin() || (is_user_logged_in() && !$preview)
             || wp_doing_ajax() || wp_doing_cron() || is_feed() || is_preview() || is_customize_preview() || is_embed()
             || (defined('REST_REQUEST') && REST_REQUEST) || (defined('DONOTCACHEPAGE') && DONOTCACHEPAGE)
             || sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'GET'
-            || isset($_GET['elementor-preview']) || isset($_GET['wpso-off'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+            || isset($_GET['elementor-preview']) || isset($_GET['openspeed-off'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
             return;
         }
-        if (!apply_filters('wpso_optimize_request', true)) {
+        if (!apply_filters('openspeed_optimize_request', true)) {
             return;
         }
         ob_start([__CLASS__, 'optimize_html']);
@@ -121,12 +121,12 @@ final class WPSO {
                 $html = self::delay_scripts($html);
             }
         } catch (\Throwable $e) {
-            error_log('wp-speed-open: optimization aborted: ' . $e->getMessage()); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+            error_log('wp-openspeed: optimization aborted: ' . $e->getMessage()); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
             return $original;
         }
         // A PCRE failure (backtrack or JIT limit) returns null: fall back to the original page.
         if (!is_string($html) || strlen($html) < strlen($original) * 0.5 || stripos($html, '</html>') === false) {
-            error_log('wp-speed-open: invalid output (' . preg_last_error_msg() . '), serving the original HTML'); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+            error_log('wp-openspeed: invalid output (' . preg_last_error_msg() . '), serving the original HTML'); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
             return $original;
         }
         return $html;
@@ -157,7 +157,7 @@ final class WPSO {
             if ($type !== '' && !in_array($type, ['text/javascript', 'module', 'application/javascript'], true)) {
                 return $m[0];
             }
-            if (in_array($type, self::NON_JS_TYPES, true) || stripos($attrs, 'data-wpso-nodelay') !== false) {
+            if (in_array($type, self::NON_JS_TYPES, true) || stripos($attrs, 'data-openspeed-nodelay') !== false) {
                 return $m[0];
             }
             $src = preg_match('#(?<![\w-])src\s*=\s*["\']([^"\']+)#i', $attrs, $s) ? $s[1] : '';
@@ -169,9 +169,9 @@ final class WPSO {
             }
             $new = preg_replace('#(?<![\w-])type\s*=\s*["\']?[^"\'\s>]+["\']?#i', '', $attrs);
             if ($src !== '') {
-                $new = preg_replace('#(?<![\w-])src\s*=#i', 'data-wpso-src=', $new);
+                $new = preg_replace('#(?<![\w-])src\s*=#i', 'data-openspeed-src=', $new);
             }
-            $extra = ' type="text/wpso-delayed"' . ($type === 'module' ? ' data-wpso-type="module"' : '');
+            $extra = ' type="text/openspeed-delayed"' . ($type === 'module' ? ' data-openspeed-type="module"' : '');
             $n++;
             return '<script' . $extra . $new . '>' . $body . '</script>';
         }, $html);
@@ -187,7 +187,7 @@ final class WPSO {
      * for code that registered them, and runs tag managers (GTM/gtag) last.
      */
     private static function loader_js() {
-        return '<script data-wpso-nodelay>(function(){var E=["keydown","mousedown","mousemove","touchmove","touchstart","touchend","wheel"],f=!1;function g(){if(f)return;f=!0;E.forEach(function(e){removeEventListener(e,g,{passive:!0})});var q0=[].slice.call(document.querySelectorAll("script[type=\\"text/wpso-delayed\\"]")),tm=function(s){return /googletagmanager|gtm\\.start|gtag\\(/.test((s.getAttribute("data-wpso-src")||"")+s.text)},q=q0.filter(function(s){return !tm(s)}).concat(q0.filter(tm)),d=[],l=[],dA=document.addEventListener,wA=window.addEventListener;q.forEach(function(s){var u=s.getAttribute("data-wpso-src");if(!u||s.getAttribute("data-wpso-type")==="module")return;var p=document.createElement("link");p.rel="preload";p.as="script";p.href=u;var co=s.getAttribute("crossorigin");if(co!==null)p.setAttribute("crossorigin",co);var ig=s.getAttribute("integrity");if(ig)p.integrity=ig;document.head.appendChild(p)});document.addEventListener=function(t,h,o){if(t==="DOMContentLoaded"||t==="readystatechange"){d.push([this,t,h]);return}return dA.call(this,t,h,o)};window.addEventListener=function(t,h,o){if(t==="load"){l.push([this,t,h]);return}if(t==="DOMContentLoaded"){d.push([this,t,h]);return}return wA.call(this,t,h,o)};var J=window.jQuery,rq=[],oR=J&&J.fn&&J.fn.ready;if(oR){J.fn.ready=function(h){rq.push(h);return this}}function c(x){try{var h=x[2];(typeof h==="function"?h:h.handleEvent.bind(h)).call(x[0],new Event(x[1]))}catch(e){console.error(e)}}(function n(){var s=q.shift();if(s&&s.hasAttribute("nomodule")&&"noModule"in HTMLScriptElement.prototype){s.parentNode.removeChild(s);return n()}if(!s){document.addEventListener=dA;window.addEventListener=wA;if(oR){J.fn.ready=oR;rq.forEach(function(h){try{h.call(document,J)}catch(e){console.error(e)}})}d.forEach(c);l.forEach(c);return}var k=document.createElement("script");for(var i=0;i<s.attributes.length;i++){var a=s.attributes[i];if(a.name==="type"||a.name==="data-wpso-src"||a.name==="data-wpso-type")continue;k.setAttribute(a.name,a.value)}var ty=s.getAttribute("data-wpso-type");if(ty)k.type=ty;var u=s.getAttribute("data-wpso-src");if(u){var ok=!1,t,end=function(){if(ok)return;ok=!0;clearTimeout(t);n()};k.async=!0;k.onload=k.onerror=end;t=setTimeout(function(){console.warn("wp-speed-open: slow script, moving on: "+u);end()},8000);k.src=u;s.parentNode.replaceChild(k,s)}else{k.text=s.text;s.parentNode.replaceChild(k,s);n()}})()}E.forEach(function(e){addEventListener(e,g,{passive:!0})})})();</script>';
+        return '<script data-openspeed-nodelay>(function(){var E=["keydown","mousedown","mousemove","touchmove","touchstart","touchend","wheel"],f=!1;function g(){if(f)return;f=!0;E.forEach(function(e){removeEventListener(e,g,{passive:!0})});var q0=[].slice.call(document.querySelectorAll("script[type=\\"text/openspeed-delayed\\"]")),tm=function(s){return /googletagmanager|gtm\\.start|gtag\\(/.test((s.getAttribute("data-openspeed-src")||"")+s.text)},q=q0.filter(function(s){return !tm(s)}).concat(q0.filter(tm)),d=[],l=[],dA=document.addEventListener,wA=window.addEventListener;q.forEach(function(s){var u=s.getAttribute("data-openspeed-src");if(!u||s.getAttribute("data-openspeed-type")==="module")return;var p=document.createElement("link");p.rel="preload";p.as="script";p.href=u;var co=s.getAttribute("crossorigin");if(co!==null)p.setAttribute("crossorigin",co);var ig=s.getAttribute("integrity");if(ig)p.integrity=ig;document.head.appendChild(p)});document.addEventListener=function(t,h,o){if(t==="DOMContentLoaded"||t==="readystatechange"){d.push([this,t,h]);return}return dA.call(this,t,h,o)};window.addEventListener=function(t,h,o){if(t==="load"){l.push([this,t,h]);return}if(t==="DOMContentLoaded"){d.push([this,t,h]);return}return wA.call(this,t,h,o)};var J=window.jQuery,rq=[],oR=J&&J.fn&&J.fn.ready;if(oR){J.fn.ready=function(h){rq.push(h);return this}}function c(x){try{var h=x[2];(typeof h==="function"?h:h.handleEvent.bind(h)).call(x[0],new Event(x[1]))}catch(e){console.error(e)}}(function n(){var s=q.shift();if(s&&s.hasAttribute("nomodule")&&"noModule"in HTMLScriptElement.prototype){s.parentNode.removeChild(s);return n()}if(!s){document.addEventListener=dA;window.addEventListener=wA;if(oR){J.fn.ready=oR;rq.forEach(function(h){try{h.call(document,J)}catch(e){console.error(e)}})}d.forEach(c);l.forEach(c);return}var k=document.createElement("script");for(var i=0;i<s.attributes.length;i++){var a=s.attributes[i];if(a.name==="type"||a.name==="data-openspeed-src"||a.name==="data-openspeed-type")continue;k.setAttribute(a.name,a.value)}var ty=s.getAttribute("data-openspeed-type");if(ty)k.type=ty;var u=s.getAttribute("data-openspeed-src");if(u){var ok=!1,t,end=function(){if(ok)return;ok=!0;clearTimeout(t);n()};k.async=!0;k.onload=k.onerror=end;t=setTimeout(function(){console.warn("wp-openspeed: slow script, moving on: "+u);end()},8000);k.src=u;s.parentNode.replaceChild(k,s)}else{k.text=s.text;s.parentNode.replaceChild(k,s);n()}})()}E.forEach(function(e){addEventListener(e,g,{passive:!0})})})();</script>';
     }
 
     /**
@@ -255,16 +255,16 @@ final class WPSO {
         $b = 0;
         $html = preg_replace_callback('#(<(?:div|section|a|span|figure)\b[^>]*?)\sstyle="([^"]*?)background-image:\s*url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)\s*;?([^"]*)"#i', static function ($m) use (&$b, $exclusions) {
             $b++;
-            if ($b <= 2 || self::excluded($m[0], $exclusions) || stripos($m[1], 'data-wpso-bg') !== false
+            if ($b <= 2 || self::excluded($m[0], $exclusions) || stripos($m[1], 'data-openspeed-bg') !== false
                 || stripos($m[2] . $m[4], 'url(') !== false || preg_match('#^\s*!\s*important#i', $m[4])) {
                 return $m[0];
             }
             $rest = trim($m[2] . $m[4]);
-            return $m[1] . ' data-wpso-bg="' . esc_attr($m[3]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '');
+            return $m[1] . ' data-openspeed-bg="' . esc_attr($m[3]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '');
         }, (string) $html);
-        if (is_string($html) && $b > 2 && strpos($html, 'data-wpso-bg=') !== false) {
-            $js = '<script data-wpso-nodelay>(function(){var e=[].slice.call(document.querySelectorAll("[data-wpso-bg]"));'
-                . 'function s(x){x.style.backgroundImage="url(\""+x.getAttribute("data-wpso-bg")+"\")";x.removeAttribute("data-wpso-bg")}'
+        if (is_string($html) && $b > 2 && strpos($html, 'data-openspeed-bg=') !== false) {
+            $js = '<script data-openspeed-nodelay>(function(){var e=[].slice.call(document.querySelectorAll("[data-openspeed-bg]"));'
+                . 'function s(x){x.style.backgroundImage="url(\""+x.getAttribute("data-openspeed-bg")+"\")";x.removeAttribute("data-openspeed-bg")}'
                 . 'if(!("IntersectionObserver" in window)){e.forEach(s);return}'
                 . 'var o=new IntersectionObserver(function(v){v.forEach(function(i){if(i.isIntersecting){s(i.target);o.unobserve(i.target)}})},{rootMargin:"300px"});'
                 . 'e.forEach(function(x){o.observe(x)})})();</script>';
@@ -276,12 +276,12 @@ final class WPSO {
     // ------------------------------------------------------------------ Page cache (nginx)
 
     public static function refresh_secret() {
-        return defined('WPSO_REFRESH_SECRET') && is_string(WPSO_REFRESH_SECRET) && strlen(WPSO_REFRESH_SECRET) >= 32
-            ? WPSO_REFRESH_SECRET : '';
+        return defined('OPENSPEED_REFRESH_SECRET') && is_string(OPENSPEED_REFRESH_SECRET) && strlen(OPENSPEED_REFRESH_SECRET) >= 32
+            ? OPENSPEED_REFRESH_SECRET : '';
     }
 
     public static function refresh_base() {
-        $b = defined('WPSO_REFRESH_BASE') ? (string) WPSO_REFRESH_BASE : 'http://127.0.0.1';
+        $b = defined('OPENSPEED_REFRESH_BASE') ? (string) OPENSPEED_REFRESH_BASE : 'http://127.0.0.1';
         return untrailingslashit(preg_match('#^https?://[^/\s]+#i', $b) ? $b : 'http://127.0.0.1');
     }
 
@@ -295,7 +295,7 @@ final class WPSO {
     }
 
     public static function cache_header() {
-        return defined('WPSO_CACHE_HEADER') ? (string) WPSO_CACHE_HEADER : 'X-WPSO-Cache';
+        return defined('OPENSPEED_CACHE_HEADER') ? (string) OPENSPEED_CACHE_HEADER : 'X-OpenSpeed-Cache';
     }
 
     public static function on_save_post($id, $post, $update) {
@@ -327,7 +327,7 @@ final class WPSO {
         $urls[] = home_url('/wp-sitemap.xml');
         $urls[] = home_url('/sitemap_index.xml');
         $urls[] = home_url('/' . $post->post_type . '-sitemap.xml');
-        self::refresh_urls((array) apply_filters('wpso_refresh_urls', $urls, $post));
+        self::refresh_urls((array) apply_filters('openspeed_refresh_urls', $urls, $post));
     }
 
     /**
@@ -352,7 +352,7 @@ final class WPSO {
             $path = ($p['path'] ?? '/') . (isset($p['query']) ? '?' . $p['query'] : '');
             wp_remote_get(self::refresh_base() . $path, [
                 'blocking' => false, 'timeout' => 1, 'redirection' => 0, 'sslverify' => false,
-                'headers' => ['Host' => $host_header, 'X-Forwarded-Proto' => $proto, 'X-WPSO-Refresh' => $secret, 'User-Agent' => 'wpso-refresh'],
+                'headers' => ['Host' => $host_header, 'X-Forwarded-Proto' => $proto, 'X-OpenSpeed-Refresh' => $secret, 'User-Agent' => 'openspeed-refresh'],
             ]);
             $n++;
         }
@@ -368,7 +368,7 @@ final class WPSO {
         return false !== @file_put_contents($dir . '/renew-all', gmdate('c') . ' ' . substr(sanitize_text_field((string) $reason), 0, 80) . "\n", FILE_APPEND | LOCK_EX); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
     }
 
-    /** wp-content/uploads/wp-speed-open, created with an index.php and a deny-all .htaccess (Apache). Empty on failure. */
+    /** wp-content/uploads/wp-openspeed, created with an index.php and a deny-all .htaccess (Apache). Empty on failure. */
     public static function queue_dir() {
         $up = wp_upload_dir(null, false);
         if (!empty($up['error'])) {
@@ -382,7 +382,7 @@ final class WPSO {
             // index.php and .htaccess keep the folder closed on Apache; ping.txt lets the panel check that nginx denies it.
             @file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
             @file_put_contents($dir . '/.htaccess', "Require all denied\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
-            @file_put_contents($dir . '/ping.txt', "wp-speed-open\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
+            @file_put_contents($dir . '/ping.txt', "wp-openspeed\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
         }
         return $dir;
     }

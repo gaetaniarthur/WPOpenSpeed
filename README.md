@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ WP Speed Open
+# ⚡ WP OpenSpeed
 
 ### Fast WordPress. Open code. No subscription. No hostage.
 
@@ -34,7 +34,7 @@ fast is a **yearly subscription** to a closed, premium plugin. Here is how that 
 That is how a performance plugin turns into an entry point. Your speed should not depend on a renewal date, and your
 security should never depend on a credit card.
 
-**WP Speed Open is the alternative:** free forever, open to audit, small enough to read in an afternoon, and built
+**WP OpenSpeed is the alternative:** free forever, open to audit, small enough to read in an afternoon, and built
 in the open by the people who use it.
 
 ## 🧭 Principles
@@ -59,7 +59,7 @@ flowchart LR
     N -->|MISS / BYPASS| P[PHP-FPM + WordPress]
     P -->|optimized HTML| N
     WP[WordPress admin<br/>save post / panel] -->|secret header<br/>server to server| N
-    WP -->|request file| Q[(uploads/wp-speed-open)]
+    WP -->|request file| Q[(uploads/wp-openspeed)]
     T[systemd timer<br/>preload job] -->|reads| Q
     T -->|refreshes sitemap URLs| N
 ```
@@ -84,34 +84,34 @@ flowchart LR
 | **nginx page cache** | 10 h for pages (10 min for 404/410). Never cached: logged-in users, form posts, URLs with `?`, `/wp-admin`, login, REST API, XML-RPC, cron, feeds and WooCommerce cart, checkout and account pages. |
 | **Refresh on save** | Saving a post refreshes that page, the home page, the blog page, its categories and tags, and the sitemaps, right away. Menus, Elementor templates, theme and Customizer changes request a full refresh. |
 | **Panel** | Cache status, last full refresh, server setup checklist, purge and preload, refresh one URL, regenerate Elementor CSS without deleting files, flush the object cache, optimized preview, settings and exclusions. A **Cache** menu in the admin bar and a **Refresh cache** link in the posts list. |
-| **Safety nets** | If an optimization fails (PCRE limit, exception), the original HTML is served. `WPSO_DISABLE` turns every optimization off. `?wpso-off=1` shows a page without optimization. |
+| **Safety nets** | If an optimization fails (PCRE limit, exception), the original HTML is served. `OPENSPEED_DISABLE` turns every optimization off. `?openspeed-off=1` shows a page without optimization. |
 
 ## Install
 
 ### 1. The plugin (any server)
 
-Copy `plugin/wp-speed-open` to `wp-content/plugins/` and activate it. The HTML optimizations start right away. The
-**WP Speed Open** menu shows a **Server setup** card that says what is working.
+Copy `plugin/wp-openspeed` to `wp-content/plugins/` and activate it. The HTML optimizations start right away. The
+**WP OpenSpeed** menu shows a **Server setup** card that says what is working.
 
 ### 2. The page cache (nginx)
 
-1. Copy `server/nginx/wp-speed-open-*.conf` to `/etc/nginx/wp-speed-open/`.
+1. Copy `server/nginx/wp-openspeed-*.conf` to `/etc/nginx/wp-openspeed/`.
 2. Include them:
-   - in `http {}`, before your sites: `include /etc/nginx/wp-speed-open/wp-speed-open-http.conf;`
-   - in your WordPress `server {}`: `include /etc/nginx/wp-speed-open/wp-speed-open-server.conf;`
+   - in `http {}`, before your sites: `include /etc/nginx/wp-openspeed/wp-openspeed-http.conf;`
+   - in your WordPress `server {}`: `include /etc/nginx/wp-openspeed/wp-openspeed-server.conf;`
    - in the `location ~ \.php$` block, after `include fastcgi_params;`:
-     `include /etc/nginx/wp-speed-open/wp-speed-open-php.conf;`
+     `include /etc/nginx/wp-openspeed/wp-openspeed-php.conf;`
 
    `server/nginx/example-site.conf` shows a complete server block.
-3. Create the refresh secret: `sudo server/bin/wp-speed-open-secret`. It writes these two files, readable by root
+3. Create the refresh secret: `sudo server/bin/wp-openspeed-secret`. It writes these two files, readable by root
    only, and prints the line for `wp-config.php`:
-   - `/etc/nginx/wp-speed-open/refresh-secret.map` (read by nginx)
-   - `/etc/wp-speed-open/refresh-secret` (read by the preload job)
+   - `/etc/nginx/wp-openspeed/refresh-secret.map` (read by nginx)
+   - `/etc/wp-openspeed/refresh-secret` (read by the preload job)
 4. `nginx -t && nginx -s reload`, then add to `wp-config.php`:
 
    ```php
-   define('WPSO_REFRESH_SECRET', '...');               // printed by wp-speed-open-secret
-   define('WPSO_REFRESH_BASE', 'http://127.0.0.1');    // where PHP reaches nginx (Docker: http://nginx)
+   define('OPENSPEED_REFRESH_SECRET', '...');               // printed by wp-openspeed-secret
+   define('OPENSPEED_REFRESH_BASE', 'http://127.0.0.1');    // where PHP reaches nginx (Docker: http://nginx)
    ```
 
 Note: an `add_header` inside a `location` makes nginx ignore the `add_header` lines of the `server` block. If you set
@@ -120,16 +120,16 @@ security headers at server level, repeat them in the PHP location.
 ### 3. The preload job (systemd)
 
 ```sh
-sudo install -m 755 server/bin/wp-speed-open-preload /usr/local/bin/
-sudo install -d /etc/wp-speed-open
-sudo cp server/wp-speed-open-preload.conf.example /etc/wp-speed-open/preload.conf   # edit SITE_URL and QUEUE_DIR
-sudo cp server/systemd/wp-speed-open-*.{service,timer} /etc/systemd/system/
+sudo install -m 755 server/bin/wp-openspeed-preload /usr/local/bin/
+sudo install -d /etc/wp-openspeed
+sudo cp server/wp-openspeed-preload.conf.example /etc/wp-openspeed/preload.conf   # edit SITE_URL and QUEUE_DIR
+sudo cp server/systemd/wp-openspeed-*.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now wp-speed-open-preload.timer wp-speed-open-queue.timer
+sudo systemctl enable --now wp-openspeed-preload.timer wp-openspeed-queue.timer
 ```
 
-- `wp-speed-open-preload.timer`: refreshes every URL of the sitemap every 8 hours.
-- `wp-speed-open-queue.timer`: every minute, serves the requests made in WordPress (panel buttons, menus, templates).
+- `wp-openspeed-preload.timer`: refreshes every URL of the sitemap every 8 hours.
+- `wp-openspeed-queue.timer`: every minute, serves the requests made in WordPress (panel buttons, menus, templates).
 - The job reads `sitemap_index.xml` (Yoast SEO, Rank Math) or `wp-sitemap.xml` (core).
 - It needs `bash`, `curl` and `flock`.
 
@@ -143,16 +143,16 @@ temporary file.
 
 | Constant (`wp-config.php`) | Default | |
 |---|---|---|
-| `WPSO_REFRESH_SECRET` | none | Refresh secret, 32+ characters. Without it, nothing is refreshed on save. |
-| `WPSO_REFRESH_BASE` | `http://127.0.0.1` | Where PHP reaches nginx from the server. |
-| `WPSO_CACHE_HEADER` | `X-WPSO-Cache` | Response header with the cache status (`HIT`, `MISS`, `BYPASS`...). |
-| `WPSO_DISABLE` | `false` | Emergency switch: no HTML optimization (the panel keeps working). |
+| `OPENSPEED_REFRESH_SECRET` | none | Refresh secret, 32+ characters. Without it, nothing is refreshed on save. |
+| `OPENSPEED_REFRESH_BASE` | `http://127.0.0.1` | Where PHP reaches nginx from the server. |
+| `OPENSPEED_CACHE_HEADER` | `X-OpenSpeed-Cache` | Response header with the cache status (`HIT`, `MISS`, `BYPASS`...). |
+| `OPENSPEED_DISABLE` | `false` | Emergency switch: no HTML optimization (the panel keeps working). |
 
 | Filter / attribute | |
 |---|---|
-| `wpso_optimize_request` | Return `false` to skip optimization for the current request. |
-| `wpso_refresh_urls` | Change the list of URLs refreshed when a post is saved. |
-| `data-wpso-nodelay` | On a `<script>`, keeps it out of the delay. |
+| `openspeed_optimize_request` | Return `false` to skip optimization for the current request. |
+| `openspeed_refresh_urls` | Change the list of URLs refreshed when a post is saved. |
+| `data-openspeed-nodelay` | On a `<script>`, keeps it out of the delay. |
 
 Exclusions are edited in the panel: one per line, a substring of the address, code or tag, or a regular expression
 between `#` delimiters.
@@ -174,9 +174,9 @@ docker compose -f tests/docker-compose.yml down -v
 
 ## Translations
 
-Source strings are English. `python3 tools/i18n.py` extracts them to `languages/wp-speed-open.pot`, updates every
+Source strings are English. `python3 tools/i18n.py` extracts them to `languages/wp-openspeed.pot`, updates every
 `.po`, and compiles `.mo` plus `.l10n.php` (the fast format of WordPress 6.5+). To add a language, copy the `.pot` to
-`wp-speed-open-<locale>.po`, translate it, and run the tool.
+`wp-openspeed-<locale>.po`, translate it, and run the tool.
 
 ## 🤝 Contributing
 
@@ -202,8 +202,9 @@ Have an idea? Open an issue: the roadmap is decided together.
 
 ## Name
 
-"WP" is part of the project name on GitHub. The WordPress.org directory does not accept "WP" in plugin names: a
-listing there would use another display name.
+"Open" comes first, in the tradition of OpenSSH and OpenBSD: it means the code is open, never the door. "WP" is part of
+the project name on GitHub; the WordPress.org directory does not accept "WP" in plugin names, so a listing there would
+use another display name.
 
 ## License
 
@@ -211,6 +212,6 @@ GPL-2.0-or-later. See [LICENSE](LICENSE). Free to use, study, change and share, 
 
 <div align="center">
 
-**If WP Speed Open helps your site, give it a ⭐ and tell a friend who is still paying for speed.**
+**If WP OpenSpeed helps your site, give it a ⭐ and tell a friend who is still paying for speed.**
 
 </div>

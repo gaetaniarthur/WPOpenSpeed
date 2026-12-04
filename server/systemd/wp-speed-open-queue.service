@@ -1,6 +1,0 @@
-[Unit]
-Description=WP Speed Open: serve full-refresh requests made in WordPress
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/wp-speed-open-preload if-requested
-Nice=10

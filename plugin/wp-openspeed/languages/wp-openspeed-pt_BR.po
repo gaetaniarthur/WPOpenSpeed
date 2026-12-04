@@ -1,345 +1,345 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: WP Speed Open\n"
+"Project-Id-Version: WP OpenSpeed\n"
 "Language: pt_BR\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n > 1);\n"
-"X-Domain: wp-speed-open\n"
+"X-Domain: wp-openspeed\n"
 
-#: includes/class-wpso-admin.php:25
+#: includes/class-openspeed-admin.php:25
 msgid "Request recorded: the whole page cache will be purged and preloaded by the preload job (usually within a minute)."
 msgstr "Pedido registrado: todo o cache de página será limpo e pré-carregado pela tarefa de pré-carga (normalmente em até um minuto)."
 
-#: includes/class-wpso-admin.php:26
+#: includes/class-openspeed-admin.php:26
 msgid "The cached copy of that page was refreshed."
 msgstr "A cópia da página no cache foi renovada."
 
-#: includes/class-wpso-admin.php:27
+#: includes/class-openspeed-admin.php:27
 msgid "Invalid address: use a page of this site (for example /services/)."
 msgstr "Endereço inválido: use uma página deste site (por exemplo /servicos/)."
 
-#: includes/class-wpso-admin.php:28
-msgid "Nothing was refreshed: WPSO_REFRESH_SECRET is not set in wp-config.php (see Server setup)."
-msgstr "Nada foi renovado: WPSO_REFRESH_SECRET não está definido no wp-config.php (veja Configuração do servidor)."
+#: includes/class-openspeed-admin.php:28
+msgid "Nothing was refreshed: OPENSPEED_REFRESH_SECRET is not set in wp-config.php (see Server setup)."
+msgstr "Nada foi renovado: OPENSPEED_REFRESH_SECRET não está definido no wp-config.php (veja Configuração do servidor)."
 
-#: includes/class-wpso-admin.php:29
-msgid "Could not write the request file in wp-content/uploads/wp-speed-open (check folder permissions)."
-msgstr "Não foi possível gravar o pedido em wp-content/uploads/wp-speed-open (confira as permissões da pasta)."
+#: includes/class-openspeed-admin.php:29
+msgid "Could not write the request file in wp-content/uploads/wp-openspeed (check folder permissions)."
+msgstr "Não foi possível gravar o pedido em wp-content/uploads/wp-openspeed (confira as permissões da pasta)."
 
-#: includes/class-wpso-admin.php:30
+#: includes/class-openspeed-admin.php:30
 msgid "Elementor CSS marked for regeneration: each page rewrites its CSS on the next full refresh. Current files keep serving until replaced."
 msgstr "CSS do Elementor marcado para regenerar: cada página reescreve o seu CSS na próxima renovação geral. Os arquivos atuais continuam servindo até serem substituídos."
 
-#: includes/class-wpso-admin.php:31
+#: includes/class-openspeed-admin.php:31
 msgid "Elementor is not active."
 msgstr "O Elementor não está ativo."
 
-#: includes/class-wpso-admin.php:32
+#: includes/class-openspeed-admin.php:32
 msgid "Object cache flushed."
 msgstr "Cache de objetos limpo."
 
-#: includes/class-wpso-admin.php:33
+#: includes/class-openspeed-admin.php:33
 msgid "Settings saved. A full cache refresh was requested to apply them."
 msgstr "Configurações salvas. Foi pedida uma renovação geral do cache para aplicá-las."
 
-#: includes/class-wpso-admin.php:34
+#: includes/class-openspeed-admin.php:34
 msgid "Default settings restored. A full cache refresh was requested."
 msgstr "Configurações padrão restauradas. Foi pedida uma renovação geral do cache."
 
-#: includes/class-wpso-admin.php:35
+#: includes/class-openspeed-admin.php:35
 msgid "Settings NOT saved: an exclusion line that starts with # must be a valid regular expression ending with #."
 msgstr "Configurações NÃO salvas: uma linha de exclusão que começa com # precisa ser uma expressão regular válida terminada em #."
 
-#: includes/class-wpso-admin.php:36
+#: includes/class-openspeed-admin.php:36
 msgid "Same action repeated in less than 30 seconds: ignored to protect the server."
 msgstr "Mesma ação repetida em menos de 30 segundos: ignorada para proteger o servidor."
 
-#: includes/class-wpso-admin.php:49 includes/class-wpso-admin.php:264
+#: includes/class-openspeed-admin.php:49 includes/class-openspeed-admin.php:264
 msgid "You are not allowed to do this."
 msgstr "Você não tem permissão para fazer isto."
 
-#: includes/class-wpso-admin.php:197
+#: includes/class-openspeed-admin.php:197
 msgid "Cache"
 msgstr "Cache"
 
-#: includes/class-wpso-admin.php:199 includes/class-wpso-admin.php:320
+#: includes/class-openspeed-admin.php:199 includes/class-openspeed-admin.php:320
 msgid "Purge and preload the whole cache"
 msgstr "Limpar e pré-carregar todo o cache"
 
-#: includes/class-wpso-admin.php:203
+#: includes/class-openspeed-admin.php:203
 msgid "Refresh this page in the cache"
 msgstr "Renovar esta página no cache"
 
-#: includes/class-wpso-admin.php:205
+#: includes/class-openspeed-admin.php:205
 msgid "View this page as a visitor (optimized)"
 msgstr "Ver esta página como visitante (otimizada)"
 
-#: includes/class-wpso-admin.php:209 includes/class-wpso-admin.php:322
+#: includes/class-openspeed-admin.php:209 includes/class-openspeed-admin.php:322
 msgid "Regenerate Elementor CSS"
 msgstr "Regenerar o CSS do Elementor"
 
-#: includes/class-wpso-admin.php:211
-msgid "WP Speed Open panel"
-msgstr "Painel do WP Speed Open"
+#: includes/class-openspeed-admin.php:211
+msgid "WP OpenSpeed panel"
+msgstr "Painel do WP OpenSpeed"
 
-#: includes/class-wpso-admin.php:216
+#: includes/class-openspeed-admin.php:216
 msgid "Refresh cache"
 msgstr "Renovar cache"
 
-#: includes/class-wpso-admin.php:222
+#: includes/class-openspeed-admin.php:222
 msgid "Settings"
 msgstr "Configurações"
 
-#: includes/class-wpso-admin.php:229 includes/class-wpso-admin.php:229 includes/class-wpso-admin.php:276 wp-speed-open.php:3
-msgid "WP Speed Open"
-msgstr "WP Speed Open"
+#: includes/class-openspeed-admin.php:229 includes/class-openspeed-admin.php:229 includes/class-openspeed-admin.php:276 wp-openspeed.php:3
+msgid "WP OpenSpeed"
+msgstr "WP OpenSpeed"
 
 #. translators:%s: human-readable time difference, e.g. "5 mins"
-#: includes/class-wpso-admin.php:255
+#: includes/class-openspeed-admin.php:255
 msgid "%s ago"
 msgstr "há %s"
 
-#: includes/class-wpso-admin.php:281
-msgid "WPSO_DISABLE is set in wp-config.php: no HTML optimization is applied."
-msgstr "WPSO_DISABLE está ligado no wp-config.php: nenhuma otimização de HTML é aplicada."
+#: includes/class-openspeed-admin.php:281
+msgid "OPENSPEED_DISABLE is set in wp-config.php: no HTML optimization is applied."
+msgstr "OPENSPEED_DISABLE está ligado no wp-config.php: nenhuma otimização de HTML é aplicada."
 
-#: includes/class-wpso-admin.php:297
+#: includes/class-openspeed-admin.php:297
 msgid "Page cache"
 msgstr "Cache de página"
 
-#: includes/class-wpso-admin.php:298
+#: includes/class-openspeed-admin.php:298
 msgid "Status now (home page):"
 msgstr "Estado agora (página inicial):"
 
-#: includes/class-wpso-admin.php:300
+#: includes/class-openspeed-admin.php:300
 msgid "no cache header"
 msgstr "sem cabeçalho de cache"
 
-#: includes/class-wpso-admin.php:302
+#: includes/class-openspeed-admin.php:302
 msgid "Last full refresh:"
 msgstr "Última renovação geral:"
 
 #. translators:%s: date and time
-#: includes/class-wpso-admin.php:304
+#: includes/class-openspeed-admin.php:304
 msgid "running since %s"
 msgstr "em andamento desde %s"
 
 #. translators:1: number of pages, 2: number of errors
-#: includes/class-wpso-admin.php:307
+#: includes/class-openspeed-admin.php:307
 msgid "%1$d pages, %2$d errors"
 msgstr "%1$d páginas, %2$d erros"
 
-#: includes/class-wpso-admin.php:310
+#: includes/class-openspeed-admin.php:310
 msgid "never (the preload job has not run yet)"
 msgstr "nunca (a tarefa de pré-carga ainda não rodou)"
 
-#: includes/class-wpso-admin.php:312
+#: includes/class-openspeed-admin.php:312
 msgid "Pending request:"
 msgstr "Pedido pendente:"
 
-#: includes/class-wpso-admin.php:314
+#: includes/class-openspeed-admin.php:314
 msgid "no"
 msgstr "não"
 
-#: includes/class-wpso-admin.php:317
+#: includes/class-openspeed-admin.php:317
 msgid "yes, for more than 10 minutes (is the preload job running?)"
 msgstr "sim, há mais de 10 minutos (a tarefa de pré-carga está rodando?)"
 
-#: includes/class-wpso-admin.php:317
+#: includes/class-openspeed-admin.php:317
 msgid "yes (waiting for the preload job)"
 msgstr "sim (aguardando a tarefa de pré-carga)"
 
-#: includes/class-wpso-admin.php:324
+#: includes/class-openspeed-admin.php:324
 msgid "Flush object cache"
 msgstr "Limpar o cache de objetos"
 
-#: includes/class-wpso-admin.php:329
+#: includes/class-openspeed-admin.php:329
 msgid "Page address"
 msgstr "Endereço da página"
 
-#: includes/class-wpso-admin.php:330
+#: includes/class-openspeed-admin.php:330
 msgid "/services/ or a full address"
 msgstr "/servicos/ ou o endereço completo"
 
-#: includes/class-wpso-admin.php:331
+#: includes/class-openspeed-admin.php:331
 msgid "Refresh this page"
 msgstr "Renovar esta página"
 
-#: includes/class-wpso-admin.php:333
+#: includes/class-openspeed-admin.php:333
 msgid "Saving a post or page refreshes that page, the home page and the sitemaps right away. Menus, templates, theme and settings changes request a full refresh."
 msgstr "Ao salvar um post ou uma página, ela, a página inicial e os sitemaps são renovados na hora. Mudanças de menu, templates, tema e configurações pedem uma renovação geral."
 
-#: includes/class-wpso-admin.php:337
+#: includes/class-openspeed-admin.php:337
 msgid "Server setup"
 msgstr "Configuração do servidor"
 
-#: includes/class-wpso-admin.php:339
+#: includes/class-openspeed-admin.php:339
 msgid "nginx page cache answers:"
 msgstr "O cache de página do nginx responde:"
 
-#: includes/class-wpso-admin.php:339
+#: includes/class-openspeed-admin.php:339
 msgid "yes"
 msgstr "sim"
 
-#: includes/class-wpso-admin.php:339
+#: includes/class-openspeed-admin.php:339
 msgid "not detected"
 msgstr "não detectado"
 
 #. translators:1: URL, 2: header name
-#: includes/class-wpso-admin.php:342
+#: includes/class-openspeed-admin.php:342
 msgid "Checked at %1$s, header %2$s."
 msgstr "Conferido em %1$s, cabeçalho %2$s."
 
-#: includes/class-wpso-admin.php:343
-msgid "Refresh secret (WPSO_REFRESH_SECRET):"
-msgstr "Segredo de renovação (WPSO_REFRESH_SECRET):"
+#: includes/class-openspeed-admin.php:343
+msgid "Refresh secret (OPENSPEED_REFRESH_SECRET):"
+msgstr "Segredo de renovação (OPENSPEED_REFRESH_SECRET):"
 
-#: includes/class-wpso-admin.php:343
+#: includes/class-openspeed-admin.php:343
 msgid "set"
 msgstr "definido"
 
-#: includes/class-wpso-admin.php:343
+#: includes/class-openspeed-admin.php:343
 msgid "missing: pages are not refreshed on save"
 msgstr "ausente: as páginas não são renovadas ao salvar"
 
-#: includes/class-wpso-admin.php:344
+#: includes/class-openspeed-admin.php:344
 msgid "Request folder:"
 msgstr "Pasta de pedidos:"
 
-#: includes/class-wpso-admin.php:344
+#: includes/class-openspeed-admin.php:344
 msgid "writable"
 msgstr "gravável"
 
-#: includes/class-wpso-admin.php:344
+#: includes/class-openspeed-admin.php:344
 msgid "not writable"
 msgstr "sem permissão de gravação"
 
-#: includes/class-wpso-admin.php:345
+#: includes/class-openspeed-admin.php:345
 msgid "blocked to the public"
 msgstr "bloqueada ao público"
 
-#: includes/class-wpso-admin.php:345
+#: includes/class-openspeed-admin.php:345
 msgid "PUBLIC: add the deny rule from server/nginx"
 msgstr "PÚBLICA: acrescente a regra de bloqueio de server/nginx"
 
-#: includes/class-wpso-admin.php:345
+#: includes/class-openspeed-admin.php:345
 msgid "could not check"
 msgstr "não foi possível conferir"
 
-#: includes/class-wpso-admin.php:346
+#: includes/class-openspeed-admin.php:346
 msgid "Preload job:"
 msgstr "Tarefa de pré-carga:"
 
-#: includes/class-wpso-admin.php:346
+#: includes/class-openspeed-admin.php:346
 msgid "has run"
 msgstr "já rodou"
 
-#: includes/class-wpso-admin.php:346
+#: includes/class-openspeed-admin.php:346
 msgid "not seen yet"
 msgstr "ainda não vista"
 
-#: includes/class-wpso-admin.php:348
+#: includes/class-openspeed-admin.php:348
 msgid "The HTML optimizations below work on any server. The cache, refresh and preload parts need the nginx configuration and the preload job from the server/ folder of the project."
 msgstr "As otimizações de HTML abaixo funcionam em qualquer servidor. O cache, a renovação e a pré-carga precisam da configuração do nginx e da tarefa de pré-carga da pasta server/ do projeto."
 
-#: includes/class-wpso-admin.php:352
+#: includes/class-openspeed-admin.php:352
 msgid "View the site"
 msgstr "Ver o site"
 
-#: includes/class-wpso-admin.php:353
+#: includes/class-openspeed-admin.php:353
 msgid "Logged in, you always see the page without cache and without optimization. To check what a visitor gets:"
 msgstr "Logado, você vê sempre a página sem cache e sem otimização. Para conferir o que o visitante recebe:"
 
-#: includes/class-wpso-admin.php:355
+#: includes/class-openspeed-admin.php:355
 msgid "Home page, optimized (preview)"
 msgstr "Página inicial otimizada (prévia)"
 
-#: includes/class-wpso-admin.php:356
+#: includes/class-openspeed-admin.php:356
 msgid "Home page, not optimized"
 msgstr "Página inicial sem otimização"
 
-#: includes/class-wpso-admin.php:358
+#: includes/class-openspeed-admin.php:358
 msgid "On any page of the site, use the Cache menu in the admin bar. In the posts and pages lists, each item has a \"Refresh cache\" link."
 msgstr "Em qualquer página do site, use o menu Cache na barra de administração. Nas listas de posts e páginas, cada item tem o link \"Renovar cache\"."
 
-#: includes/class-wpso-admin.php:359
+#: includes/class-openspeed-admin.php:359
 msgid "Never cached: logged-in users, form posts, addresses with ?, /wp-admin, login, REST API and feeds."
 msgstr "Nunca entra no cache: usuários logados, envios de formulário, endereços com ?, /wp-admin, login, API REST e feeds."
 
-#: includes/class-wpso-admin.php:364
+#: includes/class-openspeed-admin.php:364
 msgid "Optimizations"
 msgstr "Otimizações"
 
-#: includes/class-wpso-admin.php:368
+#: includes/class-openspeed-admin.php:368
 msgid "Delay JavaScript"
 msgstr "Adiar o JavaScript"
 
-#: includes/class-wpso-admin.php:368
+#: includes/class-openspeed-admin.php:368
 msgid "until the first visitor interaction. Largest gain on mobile."
 msgstr "até a primeira interação do visitante. Maior ganho no celular."
 
-#: includes/class-wpso-admin.php:369
+#: includes/class-openspeed-admin.php:369
 msgid "Lazy load"
 msgstr "Carregamento tardio (lazy load)"
 
-#: includes/class-wpso-admin.php:369
+#: includes/class-openspeed-admin.php:369
 msgid "images, iframes and backgrounds (the first 2 images and the exclusions load normally)."
 msgstr "de imagens, iframes e fundos (as 2 primeiras imagens e as exclusões carregam normalmente)."
 
-#: includes/class-wpso-admin.php:370
+#: includes/class-openspeed-admin.php:370
 msgid "Preload the main image"
 msgstr "Pré-carregar a imagem principal"
 
-#: includes/class-wpso-admin.php:370
+#: includes/class-openspeed-admin.php:370
 msgid "(banner) with high priority."
 msgstr "(banner) com prioridade alta."
 
-#: includes/class-wpso-admin.php:371
+#: includes/class-openspeed-admin.php:371
 msgid "Remove the emoji script"
 msgstr "Remover o script de emoji"
 
-#: includes/class-wpso-admin.php:372
+#: includes/class-openspeed-admin.php:372
 msgid "Limit Heartbeat"
 msgstr "Limitar o Heartbeat"
 
-#: includes/class-wpso-admin.php:372
+#: includes/class-openspeed-admin.php:372
 msgid "(off for visitors, every 60 s in the dashboard)."
 msgstr "(desligado para visitantes, a cada 60 s no painel)."
 
-#: includes/class-wpso-admin.php:374
+#: includes/class-openspeed-admin.php:374
 msgid "Never delay these scripts"
 msgstr "Nunca adiar estes scripts"
 
-#: includes/class-wpso-admin.php:374
+#: includes/class-openspeed-admin.php:374
 msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do endereço ou do código; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-wpso-admin.php:376
+#: includes/class-openspeed-admin.php:376
 msgid "Never lazy load"
 msgstr "Nunca carregar tardiamente"
 
-#: includes/class-wpso-admin.php:376
+#: includes/class-openspeed-admin.php:376
 msgid "(one per line: class, file name or part of the tag)"
 msgstr "(um por linha: classe, nome do arquivo ou parte da tag)"
 
-#: includes/class-wpso-admin.php:379
-msgid "A single script can also opt out with the attribute data-wpso-nodelay. Saving requests a full cache refresh."
-msgstr "Um script também pode ficar de fora com o atributo data-wpso-nodelay. Salvar pede uma renovação geral do cache."
+#: includes/class-openspeed-admin.php:379
+msgid "A single script can also opt out with the attribute data-openspeed-nodelay. Saving requests a full cache refresh."
+msgstr "Um script também pode ficar de fora com o atributo data-openspeed-nodelay. Salvar pede uma renovação geral do cache."
 
-#: includes/class-wpso-admin.php:380
+#: includes/class-openspeed-admin.php:380
 msgid "Save settings"
 msgstr "Salvar configurações"
 
-#: includes/class-wpso-admin.php:381
+#: includes/class-openspeed-admin.php:381
 msgid "Restore the default settings?"
 msgstr "Restaurar as configurações padrão?"
 
-#: includes/class-wpso-admin.php:381
+#: includes/class-openspeed-admin.php:381
 msgid "Restore defaults"
 msgstr "Restaurar padrão"
 
-#: wp-speed-open.php:4
+#: wp-openspeed.php:4
 msgid "Front-end performance with no public endpoints: delays JavaScript until the first visitor interaction, native lazy loading, LCP image priority, and a control panel for an nginx fastcgi page cache (purge, refresh on save, full preload)."
 msgstr "Desempenho de front-end sem nenhuma rota pública: adia o JavaScript até a primeira interação do visitante, lazy load nativo, prioridade para a imagem principal (LCP) e um painel para o cache de página fastcgi do nginx (limpar, renovar ao salvar, pré-carga geral)."

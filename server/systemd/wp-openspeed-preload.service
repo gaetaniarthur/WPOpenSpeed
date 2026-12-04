@@ -1,0 +1,6 @@
+[Unit]
+Description=WP OpenSpeed: refresh every page of the sitemap in the nginx cache
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wp-openspeed-preload all
+Nice=10
