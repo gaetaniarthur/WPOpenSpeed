@@ -1,0 +1,5 @@
+tests/.env
+tests/.secret/
+tests/.nginx/
+__pycache__/
+*.zip
