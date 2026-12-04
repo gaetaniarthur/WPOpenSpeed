@@ -1,0 +1,7 @@
+[Unit]
+Description=WP Speed Open: look for full-refresh requests every minute
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+[Install]
+WantedBy=timers.target

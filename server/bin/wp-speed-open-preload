@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# WP Speed Open preload job: refreshes every URL of the sitemap in the nginx page cache.
+#
+#   wp-speed-open-preload all            refresh everything (timer: every 8 h)
+#   wp-speed-open-preload if-requested   only if WordPress asked for it (timer: every minute; panel buttons, menus,
+#                                     templates and settings changes drop a request file)
+#
+# Settings: /etc/wp-speed-open/preload.conf (shell syntax) or environment variables; WPSO_CONF overrides the path.
+#   SITE_URL=https://example.com                       required: the public address of the site
+#   QUEUE_DIR=/var/www/html/wp-content/uploads/wp-speed-open   required: the request folder (as seen from this host)
+#   ORIGIN=http://127.0.0.1                            where nginx listens, bypassing any CDN
+#   SECRET_FILE=/etc/wp-speed-open/refresh-secret         written by wp-speed-open-secret
+#   DOCKER_CONTAINER=                                  optional: run the requests inside this container (nginx
+#                                                      reachable only from the Docker network); needs curl inside it
+#   DELAY=0.3  MAX_URLS=5000  TIMEOUT=60               pause between pages, URL cap, seconds per request
+#
+# The secret is never placed on a command line (it would show in "ps"): curl reads the header from a private file.
+set -euo pipefail
+MODE="${1:-all}"
+CONF="${WPSO_CONF:-/etc/wp-speed-open/preload.conf}"
+# shellcheck source=/dev/null
+[[ -r "$CONF" ]] && . "$CONF"
+: "${SITE_URL:?set SITE_URL in $CONF}" "${QUEUE_DIR:?set QUEUE_DIR in $CONF}"
+ORIGIN="${ORIGIN:-http://127.0.0.1}"; SECRET_FILE="${SECRET_FILE:-/etc/wp-speed-open/refresh-secret}"
+DOCKER_CONTAINER="${DOCKER_CONTAINER:-}"; DELAY="${DELAY:-0.3}"; MAX_URLS="${MAX_URLS:-5000}"; TIMEOUT="${TIMEOUT:-60}"
+case "$MODE" in all|if-requested) ;; *) echo "usage: $0 [all|if-requested]" >&2; exit 2 ;; esac
+[[ -r "$SECRET_FILE" ]] || { echo "cannot read $SECRET_FILE (run wp-speed-open-secret)" >&2; exit 1; }
+[[ -d "$QUEUE_DIR" ]] || { echo "QUEUE_DIR does not exist: $QUEUE_DIR (activate the plugin first)" >&2; exit 1; }
+
+REQUEST="$QUEUE_DIR/renew-all"
+STATUS="$QUEUE_DIR/status.json"
+LOCK="${LOCK_FILE:-/run/wp-speed-open-preload.lock}"
+exec 9>"$LOCK" 2>/dev/null || exec 9>"/tmp/wp-speed-open-preload.lock"
+if ! flock -n 9; then
+  [[ "$MODE" == "if-requested" ]] && exit 0   # a run is already going; the request will be seen next minute
+  flock 9
+fi
+if [[ "$MODE" == "if-requested" ]]; then
+  [[ -s "$REQUEST" ]] || exit 0
+  REASON="$(tail -1 "$REQUEST" | cut -c1-120 | tr -d '"\\')"
+  : > "$REQUEST"
+else
+  REASON="scheduled"
+fi
+HOST="$(printf '%s' "$SITE_URL" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')"
+PROTO="$(printf '%s' "$SITE_URL" | sed -E 's#://.*$##')"
+START="$(date -u +%FT%TZ)"
+write_status() {   # owner and permissions follow the folder (usually the web server user)
+  printf '%s\n' "$1" > "$STATUS.tmp" && chmod 644 "$STATUS.tmp" && chown --reference="$QUEUE_DIR" "$STATUS.tmp" 2>/dev/null || true
+  mv "$STATUS.tmp" "$STATUS"
+}
+write_status "$(printf '{"state":"running","start":"%s","reason":"%s"}' "$START" "$REASON")"
+
+# The worker runs where nginx is reachable: here, or inside DOCKER_CONTAINER. It reads the secret from stdin (first
+# line), writes the curl header file with umask 077, and prints "ok errors".
+WORKER='set -eu
+IFS= read -r SECRET
+umask 077; HDR="$(mktemp)"; trap "rm -f \"$HDR\"" EXIT
+printf "X-WPSO-Refresh: %s\n" "$SECRET" > "$HDR"; unset SECRET
+g(){ curl -s -m "$TIMEOUT" -H "Host: $HOST" -H "X-Forwarded-Proto: $PROTO" -H @"$HDR" -A "wpso-preload" "$@"; }
+locs(){ g "$ORIGIN$1" | grep -oE "<loc>[^<]+" | sed -E "s#<loc>(https?://[^/]+)?##" || true; }
+LIST="/"
+TOP="$(locs /sitemap_index.xml)"; [ -n "$TOP" ] || TOP="$(locs /wp-sitemap.xml)"
+for sm in $TOP; do
+  case "$sm" in *.xml|*.xml\?*) LIST="$LIST $sm $(locs "$sm" | grep -viE "\.(jpe?g|png|webp|avif|gif|pdf)$" || true)";; *) LIST="$LIST $sm";; esac
+done
+ok=0; err=0; n=0
+for p in $(printf "%s\n" $LIST | awk "NF && !seen[\$0]++"); do
+  n=$((n+1)); [ "$n" -le "$MAX_URLS" ] || break
+  c="$(g -o /dev/null -w "%{http_code}" "$ORIGIN$p" || echo 000)"
+  case "$c" in 200|301|302|404|410) ok=$((ok+1));; *) err=$((err+1));; esac
+  sleep "$DELAY"
+done
+echo "$ok $err"'
+VARS=(HOST="$HOST" PROTO="$PROTO" ORIGIN="$ORIGIN" TIMEOUT="$TIMEOUT" DELAY="$DELAY" MAX_URLS="$MAX_URLS")
+if [[ -n "$DOCKER_CONTAINER" ]]; then
+  DOCKER_ENV=()
+  for v in "${VARS[@]}"; do DOCKER_ENV+=(-e "$v"); done
+  RES="$(docker exec -i "${DOCKER_ENV[@]}" "$DOCKER_CONTAINER" sh -c "$WORKER" < "$SECRET_FILE")"
+else
+  RES="$(env "${VARS[@]}" sh -c "$WORKER" < "$SECRET_FILE")"
+fi
+read -r OK ERR <<<"${RES:-0 1}"
+write_status "$(printf '{"state":"ok","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d}' "$START" "$(date -u +%FT%TZ)" "$REASON" "$OK" "$ERR")"
+command -v logger >/dev/null && logger -t wp-speed-open "$MODE: refreshed=$OK errors=$ERR" || true
+echo "refreshed=$OK errors=$ERR"
