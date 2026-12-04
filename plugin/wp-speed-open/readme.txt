@@ -1,0 +1,52 @@
+=== WP Speed Open ===
+Contributors: (add your WordPress.org username)
+Tags: performance, cache, nginx, lazy load, delay javascript
+Requires at least: 6.5
+Tested up to: 7.1
+Requires PHP: 8.1
+Stable tag: 1.0.0
+License: GPLv2 or later
+License URI: https://www.gnu.org/licenses/gpl-2.0.html
+
+Front-end performance with no public endpoints: delay JavaScript, lazy load, LCP priority and an nginx page cache panel.
+
+== Description ==
+
+WP Speed Open makes WordPress pages faster without adding attack surface:
+
+* **Delay JavaScript** until the first visitor interaction (keyboard, mouse, touch, scroll). Scripts keep their order, run once, and code that waits for DOMContentLoaded, load or jQuery ready still runs. Tag managers run last.
+* **Lazy load** images, iframes and inline backgrounds with native browser features. The first two images, hidden iframes and your exclusions load normally.
+* **LCP priority**: the main image gets fetchpriority="high" and a preload per media query, so phones download only the mobile version.
+* **Removes the emoji script** and **limits Heartbeat**.
+* **nginx page cache panel**: purge and preload everything, refresh one page, regenerate Elementor CSS, flush the object cache, preview the optimized page. Saving a post refreshes that page, the home page and the sitemaps right away.
+
+Design rule: **no public route, no AJAX action, no file download, no code written to disk.** The page cache lives in nginx (fastcgi_cache), outside PHP. A full refresh is a request file that a server job (systemd timer) picks up. The refresh secret never reaches PHP.
+
+The HTML optimizations work on any server. The cache, refresh and preload parts need the nginx configuration and the preload job from the project repository (folder server/).
+
+Translations: English and Brazilian Portuguese included.
+
+== Installation ==
+
+1. Upload the plugin folder to /wp-content/plugins/ and activate it. The HTML optimizations start right away.
+2. Optional, for the page cache: follow the server guide in the project README (nginx include files, the secret generator and the preload timer), then add WPSO_REFRESH_SECRET to wp-config.php.
+3. Open the WP Speed Open menu: the "Server setup" card shows what is working.
+
+== Frequently Asked Questions ==
+
+= A script stopped working after activation =
+
+Add part of its address or code to "Never delay these scripts" and purge the cache. A single script can also opt out with the attribute data-wpso-nodelay.
+
+= Does it work with Apache or without nginx? =
+
+The HTML optimizations do. The page cache panel needs nginx with the provided configuration.
+
+= Where are the settings stored? =
+
+In one autoloaded option, wpso_options. Uninstalling the plugin removes it and the request folder.
+
+== Changelog ==
+
+= 1.0.0 =
+* First public release.
