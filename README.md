@@ -1,23 +1,77 @@
-# WP Speed Open
+<div align="center">
 
-**Fast WordPress pages without adding attack surface.** WP Speed Open delays JavaScript until the first interaction,
-lazy loads images, iframes and backgrounds, prioritizes the main (LCP) image, and drives an **nginx page cache**:
-purge, refresh on save and full preload. Open source (GPL-2.0-or-later), English and Brazilian Portuguese.
+# ⚡ WP Speed Open
 
-[Leia em português](README.pt-BR.md)
+### Fast WordPress. Open code. No subscription. No hostage.
 
-## Why
+**An open-source, community-driven alternative to expensive premium performance plugins,
+built so that speed never costs you your security.**
 
-Cache and optimization plugins often add public endpoints, download files, or write PHP and HTML into the web root.
-Each of those features has been an entry point for real attacks. WP Speed Open follows one design rule:
+[![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
+![WordPress 6.5+](https://img.shields.io/badge/WordPress-6.5%2B-21759b.svg)
+![PHP 8.1+](https://img.shields.io/badge/PHP-8.1%2B-777bb4.svg)
+![nginx](https://img.shields.io/badge/cache-nginx%20fastcgi-009639.svg)
+![Languages](https://img.shields.io/badge/i18n-English%20%7C%20Portugu%C3%AAs-orange.svg)
+![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)
 
-> **No public route, no AJAX action, no file download, no code written to disk.**
+[Why](#-why-this-exists) · [Principles](#-principles) · [Features](#features) · [Install](#install) · [Contributing](#-contributing) · [Português](README.pt-BR.md)
 
-- The page cache lives in **nginx** (`fastcgi_cache`), outside PHP. WordPress never writes HTML files.
-- A cached page is refreshed only with a **secret header** that nginx checks. nginx strips that header before PHP,
-  so the secret never reaches PHP or plugin logs.
-- A full refresh is a **request file** that a server job (systemd timer) picks up. PHP never runs the preload.
-- The admin panel uses `admin-post.php` with nonces and `manage_options` only.
+</div>
+
+---
+
+## 💡 Why this exists
+
+Speed is not a luxury. For a small business, a slow site means lost customers. Yet the usual way to make WordPress
+fast is a **yearly subscription** to a closed, premium plugin. Here is how that usually ends:
+
+1. **The license expires**, because a card changed, a budget was cut or someone forgot.
+2. **Updates stop, quietly.** The dashboard no longer offers new versions, so nobody notices that the site is behind.
+3. **A vulnerability is published** for the version still running, and the fix sits behind the paywall.
+4. **The site is exposed**, often through the very features that made the plugin "smart": public endpoints, remote
+   downloads, files written into the web root.
+
+That is how a performance plugin turns into an entry point. Your speed should not depend on a renewal date, and your
+security should never depend on a credit card.
+
+**WP Speed Open is the alternative:** free forever, open to audit, small enough to read in an afternoon, and built
+in the open by the people who use it.
+
+## 🧭 Principles
+
+| | |
+|---|---|
+| 🔓 **Open, forever** | GPL-2.0-or-later. No license key, no "pro" tier, no feature held back. |
+| 🛡️ **Secure by design** | No public route, no AJAX action, no remote download, no code written to disk. Less surface, fewer surprises. |
+| 🪶 **Small and readable** | A few hundred lines of PHP you can actually review. If you cannot audit it, you cannot trust it. |
+| 🧱 **The right tool for each job** | The page cache lives in **nginx**, outside PHP, where it is fast and hard to abuse. PHP only optimizes the HTML. |
+| 🔁 **Never breaks the page** | Any optimization error falls back to the original HTML. One constant turns everything off. |
+| 🧪 **Tested for real** | A Docker lab runs the actual nginx config, and end-to-end tests cover every feature. |
+| 🌍 **For everyone** | English and Brazilian Portuguese out of the box, and an easy path for more languages. |
+| 🤝 **Built together** | Issues, ideas, translations and pull requests are welcome. This is a community project, not a product. |
+
+## 🏗️ How it works
+
+```mermaid
+flowchart LR
+    V[Visitor] -->|GET| N[nginx<br/>fastcgi_cache]
+    N -->|HIT| V
+    N -->|MISS / BYPASS| P[PHP-FPM + WordPress]
+    P -->|optimized HTML| N
+    WP[WordPress admin<br/>save post / panel] -->|secret header<br/>server to server| N
+    WP -->|request file| Q[(uploads/wp-speed-open)]
+    T[systemd timer<br/>preload job] -->|reads| Q
+    T -->|refreshes sitemap URLs| N
+```
+
+- Visitors get pages straight from the **nginx cache**. Logged-in users, forms, the admin, the REST API and URLs with
+  `?` are never cached.
+- When you save a post, WordPress asks nginx (server to server, with a **secret header** that never reaches PHP) to
+  refresh that page, the home page and the sitemaps.
+- A **full refresh** is just a request file. A small server job picks it up and preloads every URL of your sitemap,
+  so PHP never runs heavy work inside a web request.
+
+---
 
 ## Features
 
@@ -124,6 +178,28 @@ Source strings are English. `python3 tools/i18n.py` extracts them to `languages/
 `.po`, and compiles `.mo` plus `.l10n.php` (the fast format of WordPress 6.5+). To add a language, copy the `.pot` to
 `wp-speed-open-<locale>.po`, translate it, and run the tool.
 
+## 🤝 Contributing
+
+This project grows with its community. You can help by:
+
+- **Reporting** a bug or a site where something breaks (with the theme and plugins involved);
+- **Testing** on your stack (other themes, page builders, hosting setups) and sharing the results;
+- **Translating** the plugin into your language (see [Translations](#translations));
+- **Improving** the code or the docs with a pull request.
+
+Before a pull request, run the lab and the tests (`tests/up.sh`, then `python3 tests/e2e.py`). Keep the design rule:
+no public route, no remote download, nothing written to the web root. Security issues go through private reporting
+(see [SECURITY.md](SECURITY.md)), never a public issue.
+
+## 🗺️ Roadmap
+
+- More page builders and themes covered by the default exclusions.
+- Packaging helpers (a release zip, a container image for the lab).
+- Optional purge of single URLs from a CDN.
+- More translations.
+
+Have an idea? Open an issue: the roadmap is decided together.
+
 ## Name
 
 "WP" is part of the project name on GitHub. The WordPress.org directory does not accept "WP" in plugin names: a
@@ -131,4 +207,10 @@ listing there would use another display name.
 
 ## License
 
-GPL-2.0-or-later. See [LICENSE](LICENSE).
+GPL-2.0-or-later. See [LICENSE](LICENSE). Free to use, study, change and share, today and forever.
+
+<div align="center">
+
+**If WP Speed Open helps your site, give it a ⭐ and tell a friend who is still paying for speed.**
+
+</div>

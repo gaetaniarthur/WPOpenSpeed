@@ -9,16 +9,29 @@ inglês e português do Brasil.
 
 ## Por quê
 
-Plugins de cache e otimização costumam abrir rotas públicas, baixar arquivos ou gravar PHP e HTML dentro do site.
-Cada um desses recursos já foi porta de entrada de ataques reais. O WP Speed Open segue uma regra de desenho:
+Velocidade não é luxo: site lento perde cliente. Mesmo assim, o caminho comum para deixar o WordPress rápido é uma
+**assinatura anual** de um plugin premium fechado. E a história costuma terminar assim:
+
+1. **A licença vence**: o cartão mudou, o orçamento apertou ou alguém esqueceu.
+2. **As atualizações param, em silêncio.** O painel deixa de oferecer versões novas e ninguém percebe o atraso.
+3. **Sai uma vulnerabilidade** na versão que ainda está rodando, e a correção fica atrás do pagamento.
+4. **O site fica exposto**, muitas vezes pelos próprios recursos "espertos" do plugin: rotas públicas, downloads
+   remotos, arquivos gravados dentro do site.
+
+A sua velocidade não deveria depender de uma data de renovação, e a sua segurança nunca deveria depender de um cartão
+de crédito.
+
+**O WP Speed Open é a alternativa:** gratuito para sempre, aberto para auditoria, pequeno o bastante para ler numa
+tarde e construído em conjunto por quem usa. É um projeto colaborativo: issues, ideias, traduções e pull requests são
+bem-vindos.
+
+Regra de desenho:
 
 > **Nenhuma rota pública, nenhuma action AJAX, nenhum download, nenhum código gravado em disco.**
 
 - O cache de página fica no **nginx** (`fastcgi_cache`), fora do PHP. O WordPress nunca grava arquivos HTML.
-- Uma página do cache só é renovada com um **cabeçalho secreto** que o nginx confere. O nginx tira esse cabeçalho
-  antes do PHP, então o segredo nunca chega ao PHP nem aos logs de plugins.
-- A renovação geral é um **arquivo de pedido** que uma tarefa do servidor (timer do systemd) atende. O PHP nunca roda
-  a pré-carga.
+- Uma página do cache só é renovada com um **cabeçalho secreto** que o nginx confere e tira antes do PHP.
+- A renovação geral é um **arquivo de pedido** que uma tarefa do servidor (timer do systemd) atende.
 - O painel usa `admin-post.php` com nonce e só `manage_options`.
 
 ## Recursos
