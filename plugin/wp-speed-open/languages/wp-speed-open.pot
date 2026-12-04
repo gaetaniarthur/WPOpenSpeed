@@ -1,0 +1,343 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: WP Speed Open\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Domain: wp-speed-open\n"
+
+#: includes/class-wpso-admin.php:25
+msgid "Request recorded: the whole page cache will be purged and preloaded by the preload job (usually within a minute)."
+msgstr ""
+
+#: includes/class-wpso-admin.php:26
+msgid "The cached copy of that page was refreshed."
+msgstr ""
+
+#: includes/class-wpso-admin.php:27
+msgid "Invalid address: use a page of this site (for example /services/)."
+msgstr ""
+
+#: includes/class-wpso-admin.php:28
+msgid "Nothing was refreshed: WPSO_REFRESH_SECRET is not set in wp-config.php (see Server setup)."
+msgstr ""
+
+#: includes/class-wpso-admin.php:29
+msgid "Could not write the request file in wp-content/uploads/wp-speed-open (check folder permissions)."
+msgstr ""
+
+#: includes/class-wpso-admin.php:30
+msgid "Elementor CSS marked for regeneration: each page rewrites its CSS on the next full refresh. Current files keep serving until replaced."
+msgstr ""
+
+#: includes/class-wpso-admin.php:31
+msgid "Elementor is not active."
+msgstr ""
+
+#: includes/class-wpso-admin.php:32
+msgid "Object cache flushed."
+msgstr ""
+
+#: includes/class-wpso-admin.php:33
+msgid "Settings saved. A full cache refresh was requested to apply them."
+msgstr ""
+
+#: includes/class-wpso-admin.php:34
+msgid "Default settings restored. A full cache refresh was requested."
+msgstr ""
+
+#: includes/class-wpso-admin.php:35
+msgid "Settings NOT saved: an exclusion line that starts with # must be a valid regular expression ending with #."
+msgstr ""
+
+#: includes/class-wpso-admin.php:36
+msgid "Same action repeated in less than 30 seconds: ignored to protect the server."
+msgstr ""
+
+#: includes/class-wpso-admin.php:49 includes/class-wpso-admin.php:264
+msgid "You are not allowed to do this."
+msgstr ""
+
+#: includes/class-wpso-admin.php:197
+msgid "Cache"
+msgstr ""
+
+#: includes/class-wpso-admin.php:199 includes/class-wpso-admin.php:320
+msgid "Purge and preload the whole cache"
+msgstr ""
+
+#: includes/class-wpso-admin.php:203
+msgid "Refresh this page in the cache"
+msgstr ""
+
+#: includes/class-wpso-admin.php:205
+msgid "View this page as a visitor (optimized)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:209 includes/class-wpso-admin.php:322
+msgid "Regenerate Elementor CSS"
+msgstr ""
+
+#: includes/class-wpso-admin.php:211
+msgid "WP Speed Open panel"
+msgstr ""
+
+#: includes/class-wpso-admin.php:216
+msgid "Refresh cache"
+msgstr ""
+
+#: includes/class-wpso-admin.php:222
+msgid "Settings"
+msgstr ""
+
+#: includes/class-wpso-admin.php:229 includes/class-wpso-admin.php:229 includes/class-wpso-admin.php:276 wp-speed-open.php:3
+msgid "WP Speed Open"
+msgstr ""
+
+#. translators:%s: human-readable time difference, e.g. "5 mins"
+#: includes/class-wpso-admin.php:255
+msgid "%s ago"
+msgstr ""
+
+#: includes/class-wpso-admin.php:281
+msgid "WPSO_DISABLE is set in wp-config.php: no HTML optimization is applied."
+msgstr ""
+
+#: includes/class-wpso-admin.php:297
+msgid "Page cache"
+msgstr ""
+
+#: includes/class-wpso-admin.php:298
+msgid "Status now (home page):"
+msgstr ""
+
+#: includes/class-wpso-admin.php:300
+msgid "no cache header"
+msgstr ""
+
+#: includes/class-wpso-admin.php:302
+msgid "Last full refresh:"
+msgstr ""
+
+#. translators:%s: date and time
+#: includes/class-wpso-admin.php:304
+msgid "running since %s"
+msgstr ""
+
+#. translators:1: number of pages, 2: number of errors
+#: includes/class-wpso-admin.php:307
+msgid "%1$d pages, %2$d errors"
+msgstr ""
+
+#: includes/class-wpso-admin.php:310
+msgid "never (the preload job has not run yet)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:312
+msgid "Pending request:"
+msgstr ""
+
+#: includes/class-wpso-admin.php:314
+msgid "no"
+msgstr ""
+
+#: includes/class-wpso-admin.php:317
+msgid "yes, for more than 10 minutes (is the preload job running?)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:317
+msgid "yes (waiting for the preload job)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:324
+msgid "Flush object cache"
+msgstr ""
+
+#: includes/class-wpso-admin.php:329
+msgid "Page address"
+msgstr ""
+
+#: includes/class-wpso-admin.php:330
+msgid "/services/ or a full address"
+msgstr ""
+
+#: includes/class-wpso-admin.php:331
+msgid "Refresh this page"
+msgstr ""
+
+#: includes/class-wpso-admin.php:333
+msgid "Saving a post or page refreshes that page, the home page and the sitemaps right away. Menus, templates, theme and settings changes request a full refresh."
+msgstr ""
+
+#: includes/class-wpso-admin.php:337
+msgid "Server setup"
+msgstr ""
+
+#: includes/class-wpso-admin.php:339
+msgid "nginx page cache answers:"
+msgstr ""
+
+#: includes/class-wpso-admin.php:339
+msgid "yes"
+msgstr ""
+
+#: includes/class-wpso-admin.php:339
+msgid "not detected"
+msgstr ""
+
+#. translators:1: URL, 2: header name
+#: includes/class-wpso-admin.php:342
+msgid "Checked at %1$s, header %2$s."
+msgstr ""
+
+#: includes/class-wpso-admin.php:343
+msgid "Refresh secret (WPSO_REFRESH_SECRET):"
+msgstr ""
+
+#: includes/class-wpso-admin.php:343
+msgid "set"
+msgstr ""
+
+#: includes/class-wpso-admin.php:343
+msgid "missing: pages are not refreshed on save"
+msgstr ""
+
+#: includes/class-wpso-admin.php:344
+msgid "Request folder:"
+msgstr ""
+
+#: includes/class-wpso-admin.php:344
+msgid "writable"
+msgstr ""
+
+#: includes/class-wpso-admin.php:344
+msgid "not writable"
+msgstr ""
+
+#: includes/class-wpso-admin.php:345
+msgid "blocked to the public"
+msgstr ""
+
+#: includes/class-wpso-admin.php:345
+msgid "PUBLIC: add the deny rule from server/nginx"
+msgstr ""
+
+#: includes/class-wpso-admin.php:345
+msgid "could not check"
+msgstr ""
+
+#: includes/class-wpso-admin.php:346
+msgid "Preload job:"
+msgstr ""
+
+#: includes/class-wpso-admin.php:346
+msgid "has run"
+msgstr ""
+
+#: includes/class-wpso-admin.php:346
+msgid "not seen yet"
+msgstr ""
+
+#: includes/class-wpso-admin.php:348
+msgid "The HTML optimizations below work on any server. The cache, refresh and preload parts need the nginx configuration and the preload job from the server/ folder of the project."
+msgstr ""
+
+#: includes/class-wpso-admin.php:352
+msgid "View the site"
+msgstr ""
+
+#: includes/class-wpso-admin.php:353
+msgid "Logged in, you always see the page without cache and without optimization. To check what a visitor gets:"
+msgstr ""
+
+#: includes/class-wpso-admin.php:355
+msgid "Home page, optimized (preview)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:356
+msgid "Home page, not optimized"
+msgstr ""
+
+#: includes/class-wpso-admin.php:358
+msgid "On any page of the site, use the Cache menu in the admin bar. In the posts and pages lists, each item has a \"Refresh cache\" link."
+msgstr ""
+
+#: includes/class-wpso-admin.php:359
+msgid "Never cached: logged-in users, form posts, addresses with ?, /wp-admin, login, REST API and feeds."
+msgstr ""
+
+#: includes/class-wpso-admin.php:364
+msgid "Optimizations"
+msgstr ""
+
+#: includes/class-wpso-admin.php:368
+msgid "Delay JavaScript"
+msgstr ""
+
+#: includes/class-wpso-admin.php:368
+msgid "until the first visitor interaction. Largest gain on mobile."
+msgstr ""
+
+#: includes/class-wpso-admin.php:369
+msgid "Lazy load"
+msgstr ""
+
+#: includes/class-wpso-admin.php:369
+msgid "images, iframes and backgrounds (the first 2 images and the exclusions load normally)."
+msgstr ""
+
+#: includes/class-wpso-admin.php:370
+msgid "Preload the main image"
+msgstr ""
+
+#: includes/class-wpso-admin.php:370
+msgid "(banner) with high priority."
+msgstr ""
+
+#: includes/class-wpso-admin.php:371
+msgid "Remove the emoji script"
+msgstr ""
+
+#: includes/class-wpso-admin.php:372
+msgid "Limit Heartbeat"
+msgstr ""
+
+#: includes/class-wpso-admin.php:372
+msgid "(off for visitors, every 60 s in the dashboard)."
+msgstr ""
+
+#: includes/class-wpso-admin.php:374
+msgid "Never delay these scripts"
+msgstr ""
+
+#: includes/class-wpso-admin.php:374
+msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:376
+msgid "Never lazy load"
+msgstr ""
+
+#: includes/class-wpso-admin.php:376
+msgid "(one per line: class, file name or part of the tag)"
+msgstr ""
+
+#: includes/class-wpso-admin.php:379
+msgid "A single script can also opt out with the attribute data-wpso-nodelay. Saving requests a full cache refresh."
+msgstr ""
+
+#: includes/class-wpso-admin.php:380
+msgid "Save settings"
+msgstr ""
+
+#: includes/class-wpso-admin.php:381
+msgid "Restore the default settings?"
+msgstr ""
+
+#: includes/class-wpso-admin.php:381
+msgid "Restore defaults"
+msgstr ""
+
+#: wp-speed-open.php:4
+msgid "Front-end performance with no public endpoints: delays JavaScript until the first visitor interaction, native lazy loading, LCP image priority, and a control panel for an nginx fastcgi page cache (purge, refresh on save, full preload)."
+msgstr ""
