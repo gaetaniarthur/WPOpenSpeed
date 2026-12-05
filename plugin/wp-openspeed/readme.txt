@@ -4,7 +4,7 @@ Tags: performance, cache, nginx, lazy load, delay javascript
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -47,6 +47,11 @@ The HTML optimizations do. The page cache panel needs nginx with the provided co
 In one autoloaded option, openspeed_options. Uninstalling the plugin removes it and the request folder.
 
 == Changelog ==
+
+= 1.1.0 =
+* Minified CSS and JS made on the server, outside PHP-FPM (wp-openspeed-minify), with hashed file names and checks that never serve a stale copy.
+* Full refresh confirmed before it counts as done (no answer from the old cache, at least one HTML page), retried with growing waits, interruptions detected; the panel shows why a refresh did not finish.
+* The preload job no longer writes in the WordPress tree: the request is read as the web server user and the state lives in /var/lib/wp-openspeed.
 
 = 1.0.0 =
 * First public release.

@@ -60,8 +60,11 @@ flowchart LR
     P -->|optimized HTML| N
     WP[WordPress admin<br/>save post / panel] -->|secret header<br/>server to server| N
     WP -->|request file| Q[(uploads/wp-openspeed)]
-    T[systemd timer<br/>preload job] -->|reads| Q
+    T[systemd timer<br/>preload job, root] -->|reads as the web user| Q
     T -->|refreshes sitemap URLs| N
+    T -->|state, minified copies| D[(/var/lib/wp-openspeed)]
+    D -->|read only| WP
+    D -->|/openspeed-min/| N
 ```
 
 - Visitors get pages straight from the **nginx cache**. Logged-in users, forms, the admin, the REST API and URLs with
@@ -69,7 +72,11 @@ flowchart LR
 - When you save a post, WordPress asks nginx (server to server, with a **secret header** that never reaches PHP) to
   refresh that page, the home page and the sitemaps.
 - A **full refresh** is just a request file. A small server job picks it up and preloads every URL of your sitemap,
-  so PHP never runs heavy work inside a web request.
+  so PHP never runs heavy work inside a web request. The job only reports success when nginx really rebuilt the
+  pages; otherwise it keeps the refresh pending, shows why in the panel and retries with growing waits.
+- **Minified CSS and JS** are made on the server, outside PHP, by a separate user that the web server cannot
+  impersonate. WordPress only reads a manifest and swaps URLs; a changed file is served as the original until its new
+  copy exists.
 
 ---
 
@@ -82,6 +89,8 @@ flowchart LR
 | **LCP priority** | The first image gets `fetchpriority="high"`. A `<picture>` banner gets one `<link rel="preload">` per `<source>` media query, so phones download only the mobile image. |
 | **Clean-up** | Removes the emoji script and its DNS hint. Heartbeat is off for visitors and every 60 s in the dashboard. |
 | **nginx page cache** | 10 h for pages (10 min for 404/410). Never cached: logged-in users, form posts, URLs with `?`, `/wp-admin`, login, REST API, XML-RPC, cron, feeds and WooCommerce cart, checkout and account pages. |
+| **Minified CSS and JS** | esbuild (a real parser) makes copies of theme, plugin and core CSS/JS on the server, outside PHP-FPM, as an unprivileged user (or a throwaway container with no network in Docker). Each copy has its content hash in the name and old versions stay 48 h, so cached pages never point to a missing or different file. A copy is used only while it matches the original byte for byte; `.min` files, SRI, modules and scripts that compute their own address keep the original. |
+| **Reliable full refresh** | A refresh counts as done only when every listed page answered, at least one HTML page came back with 200 and no answer came from the old cache (a wrong secret is detected). Otherwise it stays pending and is retried after 1, 5, 15 and 60 minutes, at most five times per 8-hour cycle; a new request from WordPress gets one more attempt. Interrupted runs are detected. The panel shows the reason. |
 | **Refresh on save** | Saving a post refreshes that page, the home page, the blog page, its categories and tags, and the sitemaps, right away. Menus, Elementor templates, theme and Customizer changes request a full refresh. |
 | **Panel** | Cache status, last full refresh, server setup checklist, purge and preload, refresh one URL, regenerate Elementor CSS without deleting files, flush the object cache, optimized preview, settings and exclusions. A **Cache** menu in the admin bar and a **Refresh cache** link in the posts list. |
 | **Safety nets** | If an optimization fails (PCRE limit, exception), the original HTML is served. `OPENSPEED_DISABLE` turns every optimization off. `?openspeed-off=1` shows a page without optimization. |
@@ -129,15 +138,45 @@ sudo systemctl enable --now wp-openspeed-preload.timer wp-openspeed-queue.timer
 ```
 
 - `wp-openspeed-preload.timer`: refreshes every URL of the sitemap every 8 hours.
-- `wp-openspeed-queue.timer`: every minute, serves the requests made in WordPress (panel buttons, menus, templates).
+- `wp-openspeed-queue.timer`: every minute, serves the requests made in WordPress (panel buttons, menus, templates)
+  and retries a refresh that did not finish.
 - The job reads `sitemap_index.xml` (Yoast SEO, Rank Math) or `wp-sitemap.xml` (core).
-- It needs `bash`, `curl` and `flock`.
+- It runs as root and needs `bash`, `curl`, `flock` and `setpriv` (util-linux).
+- It never writes in the WordPress tree: the request file is read and removed **as the web server user**
+  (`WEB_USER`), and the job state goes to `/var/lib/wp-openspeed/status` (root only; WordPress reads it). If PHP has
+  `open_basedir`, add `/var/lib/wp-openspeed` to it.
 
-**Docker:** when nginx is only reachable on the Docker network, set `DOCKER_CONTAINER` to the nginx container. The
-requests then run inside it, and the container needs `curl`. Set `QUEUE_DIR` to the host path of the uploads volume.
+**Docker:** when nginx is only reachable on the Docker network, set `DOCKER_CONTAINER` to the nginx container (it
+needs `curl`). Set `WP_CONTAINER` to the WordPress container: the request is then read inside it, with `docker exec
+-u WEB_USER`, and `QUEUE_DIR` is the path inside that container. Mount `/var/lib/wp-openspeed` read-only in the
+WordPress and nginx containers, at the same path.
 
 The secret never goes on a command line: the job passes it on stdin and curl reads the header from a private
 temporary file.
+
+### 4. Minified CSS and JS (optional)
+
+```sh
+sudo install -m 755 server/bin/wp-openspeed-minify /usr/local/bin/
+sudo install -d /usr/local/lib/wp-openspeed && sudo cp server/lib/wp-openspeed-minify.php /usr/local/lib/wp-openspeed/
+# esbuild 0.28.2 for linux-x64 (npm package @esbuild/linux-x64); the sha256 is checked on install
+curl -fsSL https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.28.2.tgz | tar -xzO package/bin/esbuild > /tmp/esbuild
+sudo wp-openspeed-minify install /tmp/esbuild /usr/local/lib/wp-openspeed/wp-openspeed-minify.php
+sudo wp-openspeed-minify prepare
+```
+
+- `prepare` creates `/var/lib/wp-openspeed` (root 755) with `public/` and `manifest/` owned by the minifier user and
+  `status/` owned by root. Re-running it is safe.
+- **Server mode** (no `WP_CONTAINER`): php-cli runs as the system user `wp-openspeed-min`, created by `prepare`, which
+  must be able to read the site files and cannot write them.
+- **Docker mode** (`WP_CONTAINER` set): each run uses a throwaway container made from the WordPress image, with
+  `MIN_UID` (64990 by default; `prepare` refuses a uid that belongs to an account of the server), no network, no
+  capabilities, a read-only root filesystem and the site mounted read-only.
+- The preload job runs it before and after each full refresh. If it fails, the site keeps the originals, the panel
+  says so and it is retried every 10 minutes.
+- In the panel, turn on **Minify CSS** and **Minify JavaScript**. Another esbuild build (arm64): set `ESBUILD_SHA256`
+  in `preload.conf`.
+- WordPress in a subfolder keeps the originals (only the root of the domain is supported).
 
 ## Configuration
 
@@ -146,6 +185,7 @@ temporary file.
 | `OPENSPEED_REFRESH_SECRET` | none | Refresh secret, 32+ characters. Without it, nothing is refreshed on save. |
 | `OPENSPEED_REFRESH_BASE` | `http://127.0.0.1` | Where PHP reaches nginx from the server. |
 | `OPENSPEED_CACHE_HEADER` | `X-OpenSpeed-Cache` | Response header with the cache status (`HIT`, `MISS`, `BYPASS`...). |
+| `OPENSPEED_DATA_DIR` | `/var/lib/wp-openspeed` | Where WordPress reads the preload job state and the minified copies (read only). |
 | `OPENSPEED_DISABLE` | `false` | Emergency switch: no HTML optimization (the panel keeps working). |
 
 | Filter / attribute | |
@@ -153,6 +193,7 @@ temporary file.
 | `openspeed_optimize_request` | Return `false` to skip optimization for the current request. |
 | `openspeed_refresh_urls` | Change the list of URLs refreshed when a post is saved. |
 | `data-openspeed-nodelay` | On a `<script>`, keeps it out of the delay. |
+| `data-openspeed-nominify` | On a `<link>` or `<script>`, keeps the original file (no minified copy). |
 
 Exclusions are edited in the panel: one per line, a substring of the address, code or tag, or a regular expression
 between `#` delimiters.
@@ -162,13 +203,19 @@ between `#` delimiters.
 The `tests/` folder holds a Docker lab that runs the real nginx configuration:
 
 - WordPress with PHP-FPM behind nginx, using the files from `server/nginx`;
-- a tools container that runs `server/bin` (the secret generator and the preload job);
+- a tools container that plays the server and runs `server/bin` as root (the secret generator, the preload job and the
+  minifier, in server mode and in Docker mode);
 - end-to-end tests: optimizations, cache rules, refresh with the right or wrong secret, the header never reaching
-  PHP, refresh on save, the panel in English and Portuguese, the preload job, settings, permissions and nonces.
+  PHP, refresh on save, the panel in English and Portuguese, the preload job and its state permissions, failures shown
+  and retried, minified copies (same cached page moving to the new copy, broken minifier, both modes), settings,
+  permissions and nonces;
+- `tests/preload-retries.sh`: the real preload job with a fake clock and fake transport (waits, limits, new requests,
+  interrupted runs, wrong secret, non-HTML answers).
 
 ```sh
 tests/up.sh            # needs Docker; http://localhost:8090
 python3 tests/e2e.py
+docker compose -f tests/docker-compose.yml exec -T tools bash /opt/repo/tests/preload-retries.sh
 docker compose -f tests/docker-compose.yml down -v
 ```
 

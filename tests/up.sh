@@ -9,10 +9,17 @@ if [[ ! -f .env ]]; then
 fi
 # shellcheck source=/dev/null
 . ./.env
-mkdir -p .secret .nginx
+mkdir -p .secret .nginx .esbuild
+# esbuild for the minifier (npm package @esbuild/linux-x64 0.28.2), checked against the sha256 pinned in
+# server/bin/wp-openspeed-minify before use.
+ESB_SHA=e1698a3d5c6c0798fee4fd3b5cc816651f460c63d390a7a26ea4beb0b1884100
+if [[ ! -f .esbuild/esbuild || $(sha256sum .esbuild/esbuild | cut -d' ' -f1) != "$ESB_SHA" ]]; then
+  curl -fsSL https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.28.2.tgz | tar -xzO package/bin/esbuild > .esbuild/esbuild
+  [[ $(sha256sum .esbuild/esbuild | cut -d' ' -f1) == "$ESB_SHA" ]] || { echo "esbuild sha256 mismatch" >&2; exit 1; }
+fi
 docker compose up -d --wait db >/dev/null
 docker compose up -d tools >/dev/null
-for _ in $(seq 60); do docker compose exec -T tools sh -c 'command -v bash && command -v curl && command -v flock' >/dev/null 2>&1 && break; sleep 2; done
+for _ in $(seq 90); do docker compose exec -T tools sh -c 'command -v bash && command -v curl && command -v flock && command -v php && command -v setpriv && command -v docker' >/dev/null 2>&1 && break; sleep 2; done
 # The project's own secret generator writes the nginx map and the secret file.
 docker compose exec -T tools bash /opt/openspeed/bin/wp-openspeed-secret --nginx-dir /etc/wp-openspeed --secret-file /etc/wp-openspeed/refresh-secret >/dev/null
 cp ../server/nginx/wp-openspeed-*.conf .nginx/
@@ -33,4 +40,7 @@ fi
 wp plugin activate wp-openspeed >/dev/null
 wp config set OPENSPEED_REFRESH_SECRET "$(tr -d '\r\n' < .secret/refresh-secret)" >/dev/null
 wp config set OPENSPEED_REFRESH_BASE http://nginx >/dev/null
+# Minifier, server mode (php as the system user wp-openspeed-min inside tools): installed and prepared.
+docker compose exec -T tools bash /opt/repo/server/bin/wp-openspeed-minify install /opt/esbuild/esbuild >/dev/null
+docker compose exec -T tools bash /opt/repo/server/bin/wp-openspeed-minify prepare >/dev/null
 echo "lab up: http://localhost:8090 (admin; password in tests/.env)"

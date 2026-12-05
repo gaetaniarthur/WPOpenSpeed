@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# WP OpenSpeed minification: minified copies of the site's CSS and JS, generated OUTSIDE PHP-FPM.
+#
+#   wp-openspeed-minify install <esbuild> [<wp-openspeed-minify.php>]   (root) esbuild checked by sha256 + the minifier
+#   wp-openspeed-minify prepare                                         (root) DATA_DIR layout, owners and modes
+#   wp-openspeed-minify generate [--force]                              writes the copies (the preload job calls it)
+#   wp-openspeed-minify ready                                           exit 0 when installed and prepared
+#
+# Two modes (settings in /etc/wp-openspeed/preload.conf, shared with wp-openspeed-preload):
+#   - Docker (WP_CONTAINER set): the minifier runs in a DISPOSABLE container made from the WordPress image: its own uid
+#     (MIN_UID), no network, no capabilities, read-only root filesystem, the site mounted READ-ONLY and only DATA_DIR
+#     writable. The mounts are read from the running WordPress container (volumes or bind mounts).
+#   - Server (no WP_CONTAINER): php runs as the system user MIN_USER (created by "prepare"), which owns only the copy
+#     folders; the site must be readable by it. Needs php-cli on the server.
+#
+# DATA_DIR (default /var/lib/wp-openspeed), root 755:
+#   public/    the copies (MIN_USER/MIN_UID, 755), served by nginx at /openspeed-min/ (server/nginx)
+#   manifest/  manifest.json and the lock (MIN_USER/MIN_UID, 755), read by the plugin, never served
+#   status/    state of the preload job (root, 755), read by the plugin
+# WordPress and nginx need DATA_DIR READ-ONLY at the same path (in Docker: a read-only mount in both containers).
+#
+# Settings: DATA_DIR, WP_CONTAINER, WP_ROOT (/var/www/html: inside the container in Docker mode), WEB_USER (server
+# mode, owner check), MIN_USER (wp-openspeed-min), MIN_UID (64990, Docker mode), LIB_DIR (/usr/local/lib/wp-openspeed),
+# ESBUILD_SHA256 (pinned for esbuild 0.28.2 linux-x64; set yours for another build), TIMEOUT_MIN (600 s).
+set -euo pipefail
+CONF="${OPENSPEED_CONF:-/etc/wp-openspeed/preload.conf}"
+# shellcheck source=/dev/null
+[[ -r "$CONF" ]] && . "$CONF"
+DATA_DIR="${DATA_DIR:-/var/lib/wp-openspeed}"
+WP_CONTAINER="${WP_CONTAINER:-}"
+WP_ROOT="${WP_ROOT:-/var/www/html}"
+MIN_USER="${MIN_USER:-wp-openspeed-min}"
+MIN_UID="${MIN_UID:-64990}"
+LIB_DIR="${LIB_DIR:-/usr/local/lib/wp-openspeed}"
+LIB_MOUNT="${LIB_MOUNT:-type=bind,source=$LIB_DIR,target=/opt/wp-openspeed,readonly}"   # tests: LIB_DIR as the Docker daemon sees it
+ESBUILD_SHA256="${ESBUILD_SHA256:-e1698a3d5c6c0798fee4fd3b5cc816651f460c63d390a7a26ea4beb0b1884100}"
+TIMEOUT_MIN="${TIMEOUT_MIN:-600}"
+GEN=wp-openspeed-minify.php
+
+log() { if command -v logger >/dev/null; then logger -t wp-openspeed-minify "$*"; fi; echo "wp-openspeed-minify: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+# Source of the mount of <destination> in the WordPress container: "volume <name>" or "bind <path>".
+mount_of() {
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "'"$1"'"}}{{.Type}} {{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' "$WP_CONTAINER"
+}
+mount_arg() {   # mount_arg <destination in the WordPress container> <destination here> [ro]
+  local m; m=$(mount_of "$1")
+  [[ -n $m ]] || die "the container $WP_CONTAINER does not mount $1"
+  printf 'type=%s,source=%s,target=%s%s' "${m%% *}" "${m#* }" "$2" "${3:+,readonly}"
+}
+min_owner() { if [[ -n $WP_CONTAINER ]]; then printf '%s' "$MIN_UID"; else id -u "$MIN_USER"; fi; }
+
+case "${1:-}" in
+  install)
+    esb=${2:?usage: wp-openspeed-minify install <esbuild> [<wp-openspeed-minify.php>]}
+    gen=${3:-$(cd "$(dirname "$0")/../lib" 2>/dev/null && pwd)/$GEN}
+    [[ $(id -u) == 0 ]] || die "install needs root"
+    [[ $(sha256sum "$esb" | cut -d' ' -f1) == "$ESBUILD_SHA256" ]] || die "esbuild sha256 differs from ESBUILD_SHA256"
+    [[ -f $gen && $(head -c 5 "$gen") == '<?php' ]] || die "$gen does not look like the minifier"
+    # Each step checked on its own; success only after checking the destination.
+    failed() { rm -f "$LIB_DIR/esbuild.new" "$LIB_DIR/$GEN.new"; die "install FAILED: $1 (nothing installed)"; }
+    install -d -m 755 -o 0 -g 0 "$LIB_DIR" || failed "could not create $LIB_DIR"
+    install -m 755 -o 0 -g 0 "$esb" "$LIB_DIR/esbuild.new" || failed "could not copy esbuild"
+    install -m 644 -o 0 -g 0 "$gen" "$LIB_DIR/$GEN.new" || failed "could not copy the minifier"
+    [[ $(sha256sum "$LIB_DIR/esbuild.new" | cut -d' ' -f1) == "$ESBUILD_SHA256" ]] || failed "esbuild copied with another sha256"
+    cmp -s "$gen" "$LIB_DIR/$GEN.new" || failed "minifier copied with different content"
+    mv -f "$LIB_DIR/esbuild.new" "$LIB_DIR/esbuild" || failed "could not move esbuild"
+    mv -f "$LIB_DIR/$GEN.new" "$LIB_DIR/$GEN" || failed "could not move the minifier"
+    log "installed in $LIB_DIR (esbuild $ESBUILD_SHA256, minifier $(sha256sum "$LIB_DIR/$GEN" | cut -c1-12))"
+    ;;
+  prepare)
+    [[ $(id -u) == 0 ]] || die "prepare needs root"
+    if [[ -n $WP_CONTAINER ]]; then
+      # The uid of the copies must not belong to an account of this server (it could write the published files).
+      if getent passwd "$MIN_UID" >/dev/null; then die "MIN_UID $MIN_UID belongs to an account of this server: choose another"; fi
+    elif ! id -u "$MIN_USER" >/dev/null 2>&1; then
+      if command -v useradd >/dev/null; then useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$MIN_USER"
+      else adduser -S -D -H -h /nonexistent -s /sbin/nologin "$MIN_USER"; fi
+      log "system user $MIN_USER created"
+    fi
+    owner=$(min_owner)
+    for d in "$DATA_DIR" "$DATA_DIR/public" "$DATA_DIR/manifest" "$DATA_DIR/status"; do
+      [[ -L $d ]] && die "$d is a symlink"
+    done
+    # Idempotent: copies and manifest stay; only owners and modes are set.
+    install -d -m 755 -o 0 -g 0 "$DATA_DIR" "$DATA_DIR/status"
+    chown 0:0 "$DATA_DIR" "$DATA_DIR/status"; chmod 755 "$DATA_DIR" "$DATA_DIR/status"
+    for d in public manifest; do
+      install -d -m 755 "$DATA_DIR/$d"
+      # Recursive, without following symlinks: switching between server and Docker mode changes the owner.
+      chown -R -h "$owner:$owner" "$DATA_DIR/$d"; chmod 755 "$DATA_DIR/$d"
+    done
+    log "$DATA_DIR prepared (root and status/ owned by root; public/ and manifest/ owned by uid $owner)"
+    ;;
+  ready)
+    [[ -x $LIB_DIR/esbuild && -f $LIB_DIR/$GEN && -d $DATA_DIR/public && -d $DATA_DIR/manifest ]]
+    ;;
+  generate)
+    shift
+    [[ -f $LIB_DIR/$GEN && -x $LIB_DIR/esbuild ]] || die "minifier not installed in $LIB_DIR (run: wp-openspeed-minify install)"
+    set +e
+    if [[ -n $WP_CONTAINER ]]; then
+      IMG=$(docker inspect -f '{{.Config.Image}}' "$WP_CONTAINER") || die "container $WP_CONTAINER not found"
+      SITE=$(mount_arg "$WP_ROOT" /var/www/html ro) && DATA=$(mount_arg "$DATA_DIR" /out) || exit 1
+      out=$(timeout "$TIMEOUT_MIN" docker run --rm --network none --user "$MIN_UID:$MIN_UID" --cap-drop ALL \
+        --security-opt no-new-privileges --read-only --tmpfs /tmp:size=16m --memory 512m --pids-limit 64 \
+        --entrypoint php --mount "$SITE" --mount "$DATA" --mount "$LIB_MOUNT" \
+        "$IMG" -d disable_functions= -d opcache.enable_cli=0 -d memory_limit=256M \
+        /opt/wp-openspeed/$GEN /var/www/html --esbuild=/opt/wp-openspeed/esbuild --out=/out "$@" 2>&1)
+    else
+      command -v php >/dev/null || die "php-cli not found (server mode needs it)"
+      out=$(timeout "$TIMEOUT_MIN" setpriv --reuid="$MIN_USER" --regid="$(id -g "$MIN_USER")" --clear-groups --no-new-privs \
+        php -d disable_functions= -d opcache.enable_cli=0 -d memory_limit=256M \
+        "$LIB_DIR/$GEN" "$WP_ROOT" --esbuild="$LIB_DIR/esbuild" --out="$DATA_DIR" "$@" 2>&1)
+    fi
+    rc=$?
+    set -e
+    log "rc=$rc $(printf '%s' "$out" | tail -1)"
+    printf '%s\n' "$out"
+    exit "$rc"
+    ;;
+  *)
+    echo "usage: wp-openspeed-minify install <esbuild> [<minifier.php>] | prepare | ready | generate [--force]" >&2
+    exit 2
+    ;;
+esac

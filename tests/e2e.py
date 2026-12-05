@@ -82,16 +82,43 @@ def msg(headers):
     return urllib.parse.parse_qs(urllib.parse.urlparse(loc).query).get("openspeed-msg", [""])[0]
 
 
-def preload(mode):
-    r = dc("bash", "/opt/openspeed/bin/wp-openspeed-preload", mode, service="tools")
+STATUS_DIR = "/var/lib/wp-openspeed/status"
+QUEUE = "/var/www/html/wp-content/uploads/wp-openspeed"
+DOCKER_MODE = ["-e", "WP_CONTAINER=openspeed-lab-wordpress-1", "-e", "WEB_USER=33:33"]
+
+
+def tools(*args, env=None):
+    cmd = ["docker", "compose", "exec", "-T"] + (env or []) + ["tools"] + list(args)
+    return subprocess.run(cmd, cwd=LAB, capture_output=True, text=True)
+
+
+def preload(mode, env=None):
+    r = tools("bash", "/opt/openspeed/bin/wp-openspeed-preload", mode, env=env)
     return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def status():
+    try:
+        return json.loads(tools("cat", STATUS_DIR + "/status.json").stdout)
+    except ValueError:
+        return {}
+
+
+def as_www(cmd):
+    """Runs a shell command as the web server user (uid 33) in the tools container (the "server")."""
+    return tools("setpriv", "--reuid=33", "--regid=33", "--clear-groups", "sh", "-c", cmd)
+
+
+def expire_wait():
+    """Fake time: the next automatic attempt is due now (the failure count stays)."""
+    tools("sh", "-c", f"f={STATUS_DIR}/attempts; [ -f $f ] && sed -i -E 's/^([0-9]+) [0-9]+ [0-9]+/\\1 0 0/' $f || true")
 
 
 # ---------------------------------------------------------------- setup
 wp("option", "delete", "openspeed_options")
 wp("config", "delete", "OPENSPEED_DISABLE")
 wp("config", "set", "WP_DEBUG_LOG", "true", "--raw")
-dc("sh", "-c", "rm -f /var/www/html/wp-content/uploads/wp-openspeed/renew-all /var/www/html/wp-content/uploads/wp-openspeed/status.json", service="tools")
+tools("sh", "-c", f"rm -f {QUEUE}/renew-all {QUEUE}/renew-all.taken {STATUS_DIR}/*")
 preload("all")   # warm up with the current code
 
 # ---------------------------------------------------------------- HTML optimizations
@@ -168,8 +195,8 @@ ok(rc == 0 and re.search(r"refreshed=(\d+) errors=0", out) is not None and int(r
 ok(dc("test", "-s", "/var/www/html/wp-content/uploads/wp-openspeed/renew-all", service="tools").returncode != 0, "request consumed")
 rc, out2 = preload("if-requested")
 ok(rc == 0 and out2 == "", "nothing to do when there is no request")
-status = json.loads(dc("cat", "/var/www/html/wp-content/uploads/wp-openspeed/status.json", service="tools").stdout)
-ok(status.get("state") == "ok" and status.get("errors") == 0, "status.json written for the panel")
+st_ = status()
+ok(st_.get("state") == "ok" and st_.get("errors") == 0, "status.json written for the panel (DATA_DIR/status)")
 st, _, p = adm.req(PANEL)
 ok("pages, 0 errors" in p, "panel shows the last full refresh")
 ok(SECRET not in dc("sh", "-c", "ls /tmp", service="tools").stdout, "no secret left in temporary files")
@@ -232,6 +259,105 @@ ok(st in (403, 500) or "not allowed" in _, "editor has no access to the panel")
 st, h, b = adm.req("/wp-admin/admin-post.php?action=openspeed_all")
 ok(st == 403 or "link you followed has expired" in b, "action without nonce refused")
 wp("user", "delete", "ed", "--yes")
+
+# ---------------------------------------------------------------- job state: written by root, read by WordPress
+perm = tools("sh", "-c", "stat -c '%U %a' /var/lib/wp-openspeed /var/lib/wp-openspeed/status /var/lib/wp-openspeed/status/status.json").stdout.split()
+ok(perm == ["root", "755", "root", "755", "root", "644"], f"DATA_DIR, status/ and status.json: root 755/755/644 ({perm})")
+ok(as_www("cat /var/lib/wp-openspeed/status/status.json >/dev/null").returncode == 0, "the web server user reads the state")
+for c in ("touch /var/lib/wp-openspeed/status/x", "printf x >> /var/lib/wp-openspeed/status/status.json",
+          "rm -f /var/lib/wp-openspeed/status/status.json", "mv /var/lib/wp-openspeed/status /var/lib/wp-openspeed/s2",
+          "ln -s /etc /var/lib/wp-openspeed/s3", "printf x > /var/lib/wp-openspeed/status/renewal-pending"):
+    ok(as_www(c).returncode != 0, "the web server user cannot: " + c)
+ok("_data/wp-content" not in open(os.path.join(LAB, "..", "server", "bin", "wp-openspeed-preload")).read()
+   and "chown --reference" not in open(os.path.join(LAB, "..", "server", "bin", "wp-openspeed-preload")).read(), "the preload job never chowns or writes in the WordPress tree")
+# A request that is a symlink, made by the web server user, is read as that user: the target stays intact and the
+# reason shown is generic.
+as_www(f"printf 'synthetic-reason' > {QUEUE}/reason-test && ln -sf {QUEUE}/reason-test {QUEUE}/renew-all")
+rc, out = preload("if-requested")
+st_ = status()
+ok(rc == 0 and st_.get("reason") == "request from WordPress" and st_.get("state") == "ok"
+   and as_www(f"grep -qx synthetic-reason {QUEUE}/reason-test").returncode == 0, f"symlinked request: generic reason, target intact ({st_.get('reason')})")
+as_www(f"rm -f {QUEUE}/reason-test")
+
+# ---------------------------------------------------------------- failures are visible and retried
+tools("sh", "-c", "printf wrong-secret-0123456789abcdef0123456789 > /tmp/wrong-secret")
+wp("eval", "OpenSpeed::request_full_refresh('test: wrong secret');")
+rc, out = preload("if-requested", env=["-e", "SECRET_FILE=/tmp/wrong-secret"])
+st_ = status()
+ok(rc != 0 and st_.get("state") == "failed" and "came from the old cache" in st_.get("detail", "")
+   and tools("test", "-s", STATUS_DIR + "/renewal-pending").returncode == 0, f"wrong refresh secret: failed, refresh still pending ({st_.get('detail')})")
+st, _, p = adm.req(PANEL)
+ok("The last refresh did not finish" in p, "panel shows the refresh that did not finish")
+rc, out = preload("if-requested")
+ok(rc == 0 and out == "", "within the wait, the timer does nothing")
+expire_wait()
+rc, out = preload("if-requested")
+ok(rc == 0 and status().get("state") == "ok" and tools("test", "-e", STATUS_DIR + "/renewal-pending").returncode != 0, "secret fixed: the next run finishes on its own")
+st, _, p = adm.req(PANEL)
+ok("The last refresh did not finish" not in p, "panel clean after recovery")
+
+# ---------------------------------------------------------------- minification (server mode, then Docker mode)
+T = "/var/www/html/wp-content/themes/openspeed-min-test"
+dc("sh", "-c", f"mkdir -p {T}/css && printf '/*\\nTheme Name: OpenSpeed Min Test\\n*/\\n' > {T}/style.css"
+   f" && printf '<!doctype html><html><head><?php wp_head(); ?></head><body>min<?php wp_footer(); ?></body></html>' > {T}/index.php"
+   f" && printf '<?php add_action(\"wp_enqueue_scripts\", function () {{ wp_enqueue_style(\"t\", get_stylesheet_directory_uri() . \"/css/site.css\", [], \"1\"); wp_enqueue_script(\"t\", get_stylesheet_directory_uri() . \"/js/site.js\", [], \"1\", true); }});' > {T}/functions.php"
+   f" && mkdir -p {T}/js && printf 'function  hello ( name ) {{\\n  return \"hi \" + name ;\\n}}\\nwindow.hello = hello ;\\n' > {T}/js/site.js")
+def theme_css(version, color):
+    dc("sh", "-c", f"printf '/* version {version} */\\nbody   {{   color : #{color} ;   }}\\n' > {T}/css/site.css")
+theme_css("one", "111111")
+previous_theme = wp("theme", "list", "--status=active", "--field=name")
+wp("theme", "activate", "openspeed-min-test")
+def copy_in(body, ext):
+    m = re.search(r'/openspeed-min/wp-content/themes/openspeed-min-test/(?:css|js)/site\.[0-9a-f]{12}\.' + ext, body)
+    return m.group(0) if m else None
+st, h, _ = save(minify_css="1", minify_js="1")
+ok(msg(h) == "options", "minification turned on in the panel")
+rc, out = preload("if-requested")
+ok(rc == 0 and "minify=ok" in out, f"preload job generates the copies ({out})")
+st, c, b = get("/")
+css1, js1 = copy_in(b, "css"), copy_in(b, "js")
+st2, h2, body2 = Session().req(css1 or "/x")
+ok(css1 and st2 == 200 and body2.strip() == "body{color:#111}" and "text/css" in h2.get("Content-Type", ""), f"cached page uses the minified CSS ({css1}, {body2!r})")
+st3, _, body3 = Session().req(js1 or "/x")
+ok(js1 and st3 == 200 and "hello" in body3 and len(body3.strip()) < 70, f"and the minified JS ({js1})")
+ok(Session().req("/openspeed-min/../manifest/manifest.json")[0] in (400, 403, 404) and Session().req("/openspeed-min/x.php")[0] == 404, "manifest and non-CSS/JS paths are never served")
+st, _, p = adm.req(PANEL)
+ok("Minified CSS and JS" in p and re.search(r"Up to date:\s*<span class=\"ls-ok\">\d+ of \d+", p) is not None, "panel shows the copies")
+# Change -> panel button -> preload: the SAME cached page moves to the new copy; the old copy keeps its bytes.
+theme_css("two", "222222")
+st, h, _ = adm.req(link(adm.req(PANEL)[2], "minify"))
+ok(msg(h) == "minify", "Rebuild the copies records a request")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+css2 = copy_in(b, "css")
+ok(css2 and css2 != css1 and Session().req(css2)[2].strip() == "body{color:#222}", f"the same cached page moves to the new version ({css2})")
+ok(Session().req(css1)[2].strip() == "body{color:#111}", "the previous version keeps the same bytes")
+# Minifier broken: the preload still runs, the site keeps the originals, the panel says so; fixed: recovers alone.
+tools("mv", "/usr/local/lib/wp-openspeed/esbuild", "/usr/local/lib/wp-openspeed/esbuild.off")
+theme_css("three", "333333")
+wp("eval", "OpenSpeed::request_full_refresh('test: broken minifier');")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+ok(status().get("minify") == "not-installed" or status().get("minify") == "failed", f"minifier missing: preload still done ({status().get('minify')})")
+ok(copy_in(b, "css") is None and "openspeed-min-test/css/site.css?ver=1" in b, "changed file served as the original (never stale)")
+tools("mv", "/usr/local/lib/wp-openspeed/esbuild.off", "/usr/local/lib/wp-openspeed/esbuild")
+# Docker mode: the minifier runs in a throwaway container from the WordPress image; the request is read inside it.
+r = tools("bash", "/opt/repo/server/bin/wp-openspeed-minify", "prepare", env=DOCKER_MODE)
+ok(r.returncode == 0 and "uid 64990" in r.stderr, f"Docker mode: prepare ({r.stderr.strip()[-90:]})")
+wp("eval", "OpenSpeed::request_full_refresh('test: docker mode');")
+rc, out = preload("if-requested", env=DOCKER_MODE)
+st, c, b = get("/")
+css3 = copy_in(b, "css")
+ok(rc == 0 and "minify=ok" in out and css3 and Session().req(css3)[2].strip() == "body{color:#333}", f"Docker mode: request read in the container, copies generated, page refreshed ({out})")
+ok(tools("sh", "-c", "stat -c %u /var/lib/wp-openspeed/public").stdout.strip() == "64990", "Docker mode: copies owned by MIN_UID")
+r = tools("bash", "/opt/repo/server/bin/wp-openspeed-minify", "prepare")
+ok(r.returncode == 0, "back to server mode")
+save(minify_css=None, minify_js=None)
+preload("if-requested")
+st, c, b = get("/")
+ok(copy_in(b, "css") is None and Session().req(css3)[0] == 200, "minification off: originals again; old copies still served")
+wp("theme", "activate", previous_theme)
+dc("sh", "-c", f"rm -rf {T}")
 
 # ---------------------------------------------------------------- errors, uninstall
 log = dc("sh", "-c", "cat /var/www/html/wp-content/debug.log 2>/dev/null", service="wordpress").stdout

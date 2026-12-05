@@ -15,7 +15,7 @@ final class OpenSpeed_Admin {
         add_filter('page_row_actions', [__CLASS__, 'row_action'], 10, 2);
         add_filter('post_row_actions', [__CLASS__, 'row_action'], 10, 2);
         add_filter('plugin_action_links_' . plugin_basename(OPENSPEED_FILE), [__CLASS__, 'plugin_link']);
-        foreach (['all', 'url', 'css', 'object', 'options', 'defaults'] as $a) {
+        foreach (['all', 'url', 'css', 'object', 'options', 'defaults', 'minify'] as $a) {
             add_action('admin_post_openspeed_' . $a, [__CLASS__, 'action_' . $a]);
         }
     }
@@ -23,6 +23,7 @@ final class OpenSpeed_Admin {
     private static function messages() {
         return [
             'all'      => ['success', __('Request recorded: the whole page cache will be purged and preloaded by the preload job (usually within a minute).', 'wp-openspeed')],
+            'minify'   => ['success', __('Request recorded: the minified copies will be rebuilt with the next full cache refresh (usually within a minute).', 'wp-openspeed')],
             'url'      => ['success', __('The cached copy of that page was refreshed.', 'wp-openspeed')],
             'url-bad'  => ['error', __('Invalid address: use a page of this site (for example /services/).', 'wp-openspeed')],
             'nosecret' => ['error', __('Nothing was refreshed: OPENSPEED_REFRESH_SECRET is not set in wp-config.php (see Server setup).', 'wp-openspeed')],
@@ -96,6 +97,14 @@ final class OpenSpeed_Admin {
         self::back(OpenSpeed::request_full_refresh('panel: purge all') ? 'all' : 'noqueue');
     }
 
+    public static function action_minify() {
+        self::check('minify');
+        if (self::throttled('minify')) {
+            self::back('wait');
+        }
+        self::back(OpenSpeed::request_full_refresh('panel: rebuild minified copies') ? 'minify' : 'noqueue');
+    }
+
     public static function action_url() {
         self::check('url');
         $url = '';
@@ -164,13 +173,14 @@ final class OpenSpeed_Admin {
         self::check('options');
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- checked in check()
         $new = [];
-        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat'] as $k) {
+        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js'] as $k) {
             $new[$k] = empty($_POST[$k]) ? 0 : 1;
         }
         // phpcs:enable
         $new['delay_exclusions'] = self::lines('delay_exclusions');
         $new['lazy_exclusions'] = self::lines('lazy_exclusions');
-        foreach (array_merge($new['delay_exclusions'], $new['lazy_exclusions']) as $l) {
+        $new['minify_exclusions'] = self::lines('minify_exclusions');
+        foreach (array_merge($new['delay_exclusions'], $new['lazy_exclusions'], $new['minify_exclusions']) as $l) {
             // A line starting with # is a regular expression: it must compile and end with the # delimiter.
             if ($l[0] === '#' && (strlen($l) < 3 || substr($l, -1) !== '#' || @preg_match($l, '') === false)) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
                 self::back('regex');
@@ -229,13 +239,30 @@ final class OpenSpeed_Admin {
         add_menu_page(__('WP OpenSpeed', 'wp-openspeed'), __('WP OpenSpeed', 'wp-openspeed'), self::CAP, self::PAGE, [__CLASS__, 'page'], 'dashicons-performance', 81);
     }
 
-    /** Reads wp-content/uploads/wp-openspeed/status.json (written by the preload job) and whether a request is pending. */
+    /** File of the preload job state (DATA_DIR/status, written by the server as root; read only here). */
+    private static function status_file($name) {
+        return OpenSpeed::data_dir() . '/status/' . $name;
+    }
+
+    /**
+     * State of the preload job and whether a refresh is pending: a request not read yet (renew-all, or renew-all.taken
+     * while the server reads it) or a refresh accepted and not finished (status/renewal-pending).
+     */
     private static function state() {
         $dir = OpenSpeed::queue_dir();
-        $s = ($dir && is_readable("$dir/status.json")) ? json_decode((string) file_get_contents("$dir/status.json"), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-        $pending = $dir && is_readable("$dir/renew-all") && filesize("$dir/renew-all") > 0;
-        $pending_since = $pending ? filemtime("$dir/renew-all") : 0;
-        return [is_array($s) ? $s : null, $pending, $pending_since, $dir];
+        $f = self::status_file('status.json');
+        if (!@is_readable($f) && $dir) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- open_basedir may forbid it
+            $f = "$dir/status.json";   // written there by preload jobs older than 1.1
+        }
+        $s = @is_readable($f) ? json_decode((string) @file_get_contents($f), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged
+        $pending_since = 0;
+        foreach ([$dir ? "$dir/renew-all" : '', $dir ? "$dir/renew-all.taken" : '', self::status_file('renewal-pending')] as $p) {
+            if ($p !== '' && @is_file($p) && @filesize($p) > 0) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $t = (int) @filemtime($p); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $pending_since = $pending_since ? min($pending_since, $t) : $t;
+            }
+        }
+        return [is_array($s) ? $s : null, $pending_since > 0, $pending_since, $dir];
     }
 
     /** Requests the home page through nginx (server side) and reads the cache status header. */
@@ -306,6 +333,14 @@ final class OpenSpeed_Admin {
                                 /* translators: 1: number of pages, 2: number of errors */
                                 echo ' · ' . esc_html(sprintf(__('%1$d pages, %2$d errors', 'wp-openspeed'), (int) $status['refreshed'], (int) ($status['errors'] ?? 0)));
                             }
+                            if (!empty($status['omitted'])) {
+                                /* translators: %d: number of addresses */
+                                echo ' · ' . esc_html(sprintf(__('%d skipped (HTTP 302/403)', 'wp-openspeed'), (int) $status['omitted']));
+                            }
+                            if (($status['state'] ?? '') === 'failed') {
+                                echo '<br>' . self::badge(false, __('The last refresh did not finish', 'wp-openspeed')) // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in badge()
+                                    . ' <span class="ls-small">(' . esc_html((string) ($status['detail'] ?? '')) . '). ' . esc_html__('The server retries on its own.', 'wp-openspeed') . '</span>';
+                            }
                         } else {
                             echo self::badge(null, __('never (the preload job has not run yet)', 'wp-openspeed')); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
                         } ?></p>
@@ -358,6 +393,38 @@ final class OpenSpeed_Admin {
                     <p class="ls-small"><?php esc_html_e('On any page of the site, use the Cache menu in the admin bar. In the posts and pages lists, each item has a "Refresh cache" link.', 'wp-openspeed'); ?></p>
                     <p class="ls-small"><?php esc_html_e('Never cached: logged-in users, form posts, addresses with ?, /wp-admin, login, REST API and feeds.', 'wp-openspeed'); ?></p>
                 </div>
+
+                <?php $min = OpenSpeed::minify_summary(); $min_failed = ($status['minify'] ?? '') === 'failed' || (@is_file(self::status_file('minify-pending')) && @filesize(self::status_file('minify-pending')) > 0); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged ?>
+                <div class="ls-card">
+                    <h2><?php esc_html_e('Minified CSS and JS', 'wp-openspeed'); ?></h2>
+                    <?php if ($min_failed) : ?>
+                        <div class="notice notice-error inline"><p><strong><?php esc_html_e('The last generation of the copies failed.', 'wp-openspeed'); ?></strong> <?php esc_html_e('The site keeps serving the originals; the server retries every 10 minutes.', 'wp-openspeed'); ?></p></div>
+                    <?php endif; ?>
+                    <?php if (!$min) : ?>
+                        <p><?php echo self::badge(null, __('no copies yet', 'wp-openspeed')); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
+                        <p class="ls-small"><?php esc_html_e('The copies are made on the server, outside WordPress, by wp-openspeed-minify (server/ folder of the project), together with the cache refresh. Without it, the originals are served.', 'wp-openspeed'); ?></p>
+                    <?php else : $sum = $min['summary']; ?>
+                        <p><?php esc_html_e('Last generation:', 'wp-openspeed'); ?> <?php echo esc_html(self::when($min['generated'])); ?></p>
+                        <p><?php
+                            /* translators: 1: CSS files, 2: JS files, 3: size before, 4: size after */
+                            echo esc_html(sprintf(__('%1$d CSS and %2$d JS files: %3$s KB to %4$s KB', 'wp-openspeed'), (int) ($sum['css'] ?? 0), (int) ($sum['js'] ?? 0),
+                                number_format_i18n(((int) ($sum['before'] ?? 0)) / 1024), number_format_i18n(((int) ($sum['after'] ?? 0)) / 1024))); ?></p>
+                        <p><?php esc_html_e('Up to date:', 'wp-openspeed'); ?> <?php
+                            /* translators: 1: copies up to date, 2: total copies */
+                            echo self::badge($min['current'] === $min['total'] ? true : null, sprintf(__('%1$d of %2$d', 'wp-openspeed'), $min['current'], $min['total'])); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+                            if ($min['current'] !== $min['total']) {
+                                echo ' <span class="ls-small">' . esc_html__('(the others are served as the original until the next generation)', 'wp-openspeed') . '</span>';
+                            } ?></p>
+                        <p class="ls-small"><?php
+                            /* translators: 1: files without gain, 2: files rejected by esbuild, 3: JS files that compute their own address */
+                            echo esc_html(sprintf(__('Kept as the original: .min files, %1$d without gain, %2$d rejected by esbuild, %3$d scripts that compute their own address.', 'wp-openspeed'),
+                                (int) ($sum['no_gain'] ?? 0), (int) ($sum['rejected'] ?? 0), (int) ($sum['own_address'] ?? 0))); ?></p>
+                    <?php endif; ?>
+                    <div class="ls-buttons">
+                        <a class="button" href="<?php echo esc_url(self::link('minify')); ?>"><?php esc_html_e('Rebuild the copies now', 'wp-openspeed'); ?></a>
+                    </div>
+                    <p class="ls-small"><?php esc_html_e('A changed file is served as the original until it gets a new copy: nothing stale is ever served.', 'wp-openspeed'); ?></p>
+                </div>
             </div>
 
             <div class="ls-card" style="margin-top:16px">
@@ -370,13 +437,18 @@ final class OpenSpeed_Admin {
                     <p><label><input type="checkbox" name="preload_lcp" value="1" <?php checked(!empty($o['preload_lcp'])); ?>> <strong><?php esc_html_e('Preload the main image', 'wp-openspeed'); ?></strong> <?php esc_html_e('(banner) with high priority.', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="remove_emoji" value="1" <?php checked(!empty($o['remove_emoji'])); ?>> <strong><?php esc_html_e('Remove the emoji script', 'wp-openspeed'); ?></strong></label></p>
                     <p><label><input type="checkbox" name="limit_heartbeat" value="1" <?php checked(!empty($o['limit_heartbeat'])); ?>> <strong><?php esc_html_e('Limit Heartbeat', 'wp-openspeed'); ?></strong> <?php esc_html_e('(off for visitors, every 60 s in the dashboard).', 'wp-openspeed'); ?></label></p>
+                    <p><label><input type="checkbox" name="minify_css" value="1" <?php checked(!empty($o['minify_css'])); ?>> <strong><?php esc_html_e('Minify CSS', 'wp-openspeed'); ?></strong></label>
+                        <label style="margin-left:16px"><input type="checkbox" name="minify_js" value="1" <?php checked(!empty($o['minify_js'])); ?>> <strong><?php esc_html_e('Minify JavaScript', 'wp-openspeed'); ?></strong></label>
+                        <span class="ls-small"><?php esc_html_e('(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)', 'wp-openspeed'); ?></span></p>
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
                         <div><p><label for="ls-delay"><strong><?php esc_html_e('Never delay these scripts', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)', 'wp-openspeed'); ?></span></p>
                             <textarea id="ls-delay" name="delay_exclusions" rows="9"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('delay_exclusions'))); ?></textarea></div>
                         <div><p><label for="ls-lazy"><strong><?php esc_html_e('Never lazy load', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: class, file name or part of the tag)', 'wp-openspeed'); ?></span></p>
                             <textarea id="ls-lazy" name="lazy_exclusions" rows="9"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('lazy_exclusions'))); ?></textarea></div>
+                        <div><p><label for="ls-minify"><strong><?php esc_html_e('Never minify these files', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)', 'wp-openspeed'); ?></span></p>
+                            <textarea id="ls-minify" name="minify_exclusions" rows="5"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('minify_exclusions'))); ?></textarea></div>
                     </div>
-                    <p class="ls-small"><?php esc_html_e('A single script can also opt out with the attribute data-openspeed-nodelay. Saving requests a full cache refresh.', 'wp-openspeed'); ?></p>
+                    <p class="ls-small"><?php esc_html_e('A single script can also opt out with the attribute data-openspeed-nodelay, and a link or script tag can skip minification with data-openspeed-nominify. Saving requests a full cache refresh.', 'wp-openspeed'); ?></p>
                     <p><button class="button button-primary"><?php esc_html_e('Save settings', 'wp-openspeed'); ?></button>
                         <a class="button" href="<?php echo esc_url(self::link('defaults')); ?>" onclick="return confirm(<?php echo esc_attr(wp_json_encode(__('Restore the default settings?', 'wp-openspeed'))); ?>)"><?php esc_html_e('Restore defaults', 'wp-openspeed'); ?></a></p>
                 </form>

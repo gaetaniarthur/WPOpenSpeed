@@ -2,17 +2,37 @@
 # WP OpenSpeed preload job: refreshes every URL of the sitemap in the nginx page cache.
 #
 #   wp-openspeed-preload all            refresh everything (timer: every 8 h)
-#   wp-openspeed-preload if-requested   only if WordPress asked for it (timer: every minute; panel buttons, menus,
-#                                     templates and settings changes drop a request file)
+#   wp-openspeed-preload if-requested   timer: every minute. Serves a request left by WordPress (panel buttons, menus,
+#                                       templates, settings), retries a refresh that did not finish and retries a failed
+#                                       minification (every MINIFY_RETRY seconds)
 #
 # Settings: /etc/wp-openspeed/preload.conf (shell syntax) or environment variables; OPENSPEED_CONF overrides the path.
-#   SITE_URL=https://example.com                       required: the public address of the site
-#   QUEUE_DIR=/var/www/html/wp-content/uploads/wp-openspeed   required: the request folder (as seen from this host)
-#   ORIGIN=http://127.0.0.1                            where nginx listens, bypassing any CDN
-#   SECRET_FILE=/etc/wp-openspeed/refresh-secret         written by wp-openspeed-secret
-#   DOCKER_CONTAINER=                                  optional: run the requests inside this container (nginx
-#                                                      reachable only from the Docker network); needs curl inside it
-#   DELAY=0.3  MAX_URLS=5000  TIMEOUT=60               pause between pages, URL cap, seconds per request
+#   SITE_URL=https://example.com      required: the public address of the site
+#   QUEUE_DIR=/var/www/html/wp-content/uploads/wp-openspeed
+#                                     required: the request folder, as the web server user sees it (inside WP_CONTAINER
+#                                     in Docker mode)
+#   DATA_DIR=/var/lib/wp-openspeed    state of this job (status/) and the minified copies; WordPress reads it
+#   ORIGIN=http://127.0.0.1           where nginx listens, bypassing any CDN
+#   SECRET_FILE=/etc/wp-openspeed/refresh-secret   written by wp-openspeed-secret
+#   DOCKER_CONTAINER=                 optional: run the requests inside this (nginx) container; needs curl inside it
+#   WP_CONTAINER=                     optional (Docker): the WordPress container; the request is read inside it
+#   WEB_USER=www-data                 the web server user (server mode: user or user:group; Docker mode: uid:gid or name
+#                                     inside WP_CONTAINER)
+#   CACHE_HEADER=X-OpenSpeed-Cache    the cache status header added by server/nginx
+#   MINIFY=auto                       auto: generate minified copies when wp-openspeed-minify is installed; 0: never
+#   MINIFY_BIN=/usr/local/bin/wp-openspeed-minify   MINIFY_RETRY=600
+#   DELAY=0.3  MAX_URLS=5000  TIMEOUT=60            pause between pages, URL cap, seconds per request
+#
+# Who touches what. This job runs as root, so it NEVER opens, writes or chowns anything in the WordPress tree (the web
+# server user could swap a file for a symlink there):
+#   - the request (QUEUE_DIR/renew-all, written by WordPress) is read and consumed AS THE WEB SERVER USER (setpriv, or
+#     docker exec -u in Docker mode);
+#   - the state lives in DATA_DIR/status (root 755, files root 644): this job writes, WordPress only reads it.
+# A refresh stays pending until a run really finishes: every listed page answered, at least one HTML page with 200,
+# and no answer taken from the old cache (CACHE_HEADER HIT/STALE... means nginx did not accept the refresh secret).
+# Failures are retried with growing waits (1, 5, 15, 60 min; 5 min first when a page failed), at most five attempts per
+# 8-hour cycle; a new request from WordPress gets one more attempt, 5 min after the last failure. An attempt that was
+# interrupted (reboot, killed) counts as a failure instead of leaving the panel on "running".
 #
 # The secret is never placed on a command line (it would show in "ps"): curl reads the header from a private file.
 set -euo pipefail
@@ -22,65 +42,246 @@ CONF="${OPENSPEED_CONF:-/etc/wp-openspeed/preload.conf}"
 [[ -r "$CONF" ]] && . "$CONF"
 : "${SITE_URL:?set SITE_URL in $CONF}" "${QUEUE_DIR:?set QUEUE_DIR in $CONF}"
 ORIGIN="${ORIGIN:-http://127.0.0.1}"; SECRET_FILE="${SECRET_FILE:-/etc/wp-openspeed/refresh-secret}"
-DOCKER_CONTAINER="${DOCKER_CONTAINER:-}"; DELAY="${DELAY:-0.3}"; MAX_URLS="${MAX_URLS:-5000}"; TIMEOUT="${TIMEOUT:-60}"
+DATA_DIR="${DATA_DIR:-/var/lib/wp-openspeed}"
+DOCKER_CONTAINER="${DOCKER_CONTAINER:-}"; WP_CONTAINER="${WP_CONTAINER:-}"; WEB_USER="${WEB_USER:-www-data}"
+CACHE_HEADER="${CACHE_HEADER:-X-OpenSpeed-Cache}"
+MINIFY="${MINIFY:-auto}"; MINIFY_BIN="${MINIFY_BIN:-/usr/local/bin/wp-openspeed-minify}"; MINIFY_RETRY="${MINIFY_RETRY:-600}"
+DELAY="${DELAY:-0.3}"; MAX_URLS="${MAX_URLS:-5000}"; TIMEOUT="${TIMEOUT:-60}"
 case "$MODE" in all|if-requested) ;; *) echo "usage: $0 [all|if-requested]" >&2; exit 2 ;; esac
-[[ -r "$SECRET_FILE" ]] || { echo "cannot read $SECRET_FILE (run wp-openspeed-secret)" >&2; exit 1; }
-[[ -d "$QUEUE_DIR" ]] || { echo "QUEUE_DIR does not exist: $QUEUE_DIR (activate the plugin first)" >&2; exit 1; }
 
+ST="$DATA_DIR/status"
+STATUS="$ST/status.json"
+PENDING="$ST/renewal-pending"      # refresh asked for and not finished yet
+ATTEMPTS="$ST/attempts"            # "<failures> <next attempt> <last failure>" (epoch seconds)
+NEWREQ="$ST/new-request"           # "<when> <attempts started>": a request from WordPress after the last attempt
+RUNNING="$ST/in-progress"          # attempt started and not finished (written under the lock)
+MINPEND="$ST/minify-pending"       # the last minification failed
+REQ_MIN_WAIT=300                   # a new request gets its attempt 5 min after the last failure
 REQUEST="$QUEUE_DIR/renew-all"
-STATUS="$QUEUE_DIR/status.json"
+
 LOCK="${LOCK_FILE:-/run/wp-openspeed-preload.lock}"
 exec 9>"$LOCK" 2>/dev/null || exec 9>"/tmp/wp-openspeed-preload.lock"
 if ! flock -n 9; then
   [[ "$MODE" == "if-requested" ]] && exit 0   # a run is already going; the request will be seen next minute
   flock 9
 fi
-if [[ "$MODE" == "if-requested" ]]; then
-  [[ -s "$REQUEST" ]] || exit 0
-  REASON="$(tail -1 "$REQUEST" | cut -c1-120 | tr -d '"\\')"
-  : > "$REQUEST"
+umask 022
+say() { if command -v logger >/dev/null; then logger -t wp-openspeed "$*"; fi; }
+
+# State folder: root only, no symlink on the way.
+[[ $(id -u) == 0 ]] || { echo "wp-openspeed-preload must run as root" >&2; exit 1; }
+for d in "$DATA_DIR" "$ST"; do
+  if [[ -L $d ]]; then say "$d is a symlink; nothing done"; echo "$d is a symlink" >&2; exit 1; fi
+done
+install -d -m 755 -o 0 -g 0 "$DATA_DIR" "$ST"
+put() {   # put <file> <content>: atomic, root 644, never follows a symlink (mktemp creates a new file)
+  local t; t=$(mktemp "$ST/.tmp.XXXXXX"); printf '%s' "$2" > "$t"; chmod 644 "$t"; mv -f "$t" "$1"
+}
+clean() { tr -cd '[:print:]' | cut -c1-120; }
+
+as_web() {   # as_web <command...>: runs as the web server user
+  if [[ -n $WP_CONTAINER ]]; then
+    docker exec -u "$WEB_USER" "$WP_CONTAINER" "$@"
+  else
+    local u=${WEB_USER%%:*} g
+    if [[ $WEB_USER == *:* ]]; then g=${WEB_USER#*:}; else g=$(id -g "$u"); fi
+    setpriv --reuid="$u" --regid="$g" --clear-groups --no-new-privs "$@"
+  fi
+}
+
+MIN_STATE="off"
+minify() {
+  if [[ $MINIFY == 0 ]]; then MIN_STATE="off"; return 0; fi
+  if ! { [[ -x $MINIFY_BIN ]] && "$MINIFY_BIN" ready 2>/dev/null; }; then MIN_STATE="not-installed"; return 0; fi
+  if "$MINIFY_BIN" generate >/dev/null 2>&1; then
+    [[ $MIN_STATE == failed ]] || MIN_STATE="ok"
+  else
+    MIN_STATE="failed"
+    put "$MINPEND" "$(date -u +%FT%TZ) $1"
+    say "minification failed ($1); the site keeps the originals; next attempt in ${MINIFY_RETRY}s"
+  fi
+}
+
+# 1. New request from WordPress, consumed as the web server user (atomic mv; a request made later lands in a new
+#    file). It becomes a pending refresh here. A batch already taken (.taken) is resumed first.
+if req=$(as_web sh -c '
+    f=$1
+    if [ ! -s "$f.taken" ]; then
+      [ -s "$f" ] || exit 0
+      mv -f "$f" "$f.taken" || exit 1
+    fi
+    # The text is optional: the batch is always confirmed, even without a readable reason.
+    printf "request: "
+    if [ -f "$f.taken" ] && [ ! -L "$f.taken" ]; then
+      timeout 2 tail -c 256 "$f.taken" | tail -n 1
+    fi
+  ' sh "$REQUEST" 2>/dev/null); then
+  if [[ $req == "request: "* ]]; then
+    reason=$(printf '%s' "${req#request: }" | clean)
+    put "$PENDING" "${reason:-request from WordPress}"
+    put "$NEWREQ" "$(date +%s) 0"$'\n'
+    as_web rm -f "$REQUEST.taken"
+  fi
 else
-  REASON="scheduled"
+  say "could not read the request folder as $WEB_USER"
 fi
+
+if [[ "$MODE" == "if-requested" ]]; then
+  if [[ ! -s "$PENDING" ]]; then
+    # No pending refresh: only retry a failed minification, without preload, at the agreed interval.
+    [[ -s "$MINPEND" ]] || exit 0
+    age=$(( $(date +%s) - $(stat -c %Y "$MINPEND") ))
+    (( age >= MINIFY_RETRY )) || exit 0
+    minify "retry"
+    if [[ $MIN_STATE == ok ]]; then
+      # Cached pages still point to the originals: a full refresh is now pending (served next minute).
+      put "$PENDING" "$(date -u +%FT%TZ) minification recovered"
+      rm -f "$MINPEND"
+      say "minification recovered; full refresh pending"
+    else
+      touch "$MINPEND"   # the interval counts from this attempt
+    fi
+    exit 0
+  fi
+elif [[ ! -s $PENDING ]]; then
+  put "$PENDING" "scheduled"
+fi
+REASON="$(tail -n 1 "$PENDING" | clean)"
+failures=0; next=0; last=0
+if [[ -s $ATTEMPTS ]]; then
+  read -r failures next last < "$ATTEMPTS" || true
+  failures=${failures:-0}; next=${next:-0}; last=${last:-0}
+fi
+
+START="$(date -u +%FT%TZ)"
+status() {   # status <state> [refreshed errors detail]
+  local detail=${4:-} reason=$REASON
+  reason=${reason//\\/\\\\}
+  reason=${reason//\"/\\\"}
+  put "$STATUS" "$(printf '{"state":"%s","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d,"omitted":%d,"minify":"%s","detail":"%s"}\n' \
+    "$1" "$START" "$(date -u +%FT%TZ)" "$reason" "${2:-0}" "${3:-0}" "${OMITTED:-0}" "$MIN_STATE" "${detail//\"/}")"
+}
+record_failure() {   # record_failure <refreshed> <errors> <detail>: counts the failure and schedules the next attempt
+  local ok=$1 errors=$2 detail=$3 wait
+  failures=$((failures + 1))
+  case $failures in 1) wait=60;; 2) wait=300;; 3) wait=900;; 4) wait=3600;; *) wait=0;; esac
+  if (( wait > 0 )); then
+    # A page error does not need the quick retry used for transport or sitemap failures.
+    if (( errors > 0 && wait < 300 )); then wait=300; fi
+    detail+="; next attempt in $((wait / 60)) min"
+  else
+    detail+="; next attempt with the scheduled full refresh or a new request from WordPress"
+  fi
+  last=$(date +%s); next=$(( last + wait ))
+  put "$ATTEMPTS" "$failures $next $last"$'\n'
+  status failed "$ok" "$errors" "$detail"
+  rm -f "$RUNNING"
+  say "$MODE: $detail"
+}
+fail_run() {   # failure of this attempt: it served every request received before it started
+  record_failure "$@"
+  rm -f "$NEWREQ"
+  exit 1
+}
+
+# An interrupted attempt: whoever gets here holds the lock, so whoever wrote the marker died midway.
+if [[ -e $RUNNING ]]; then
+  START="$(tail -n 1 "$RUNNING" | clean)"
+  record_failure 0 0 "refresh interrupted before it finished"
+  START="$(date -u +%FT%TZ)"
+fi
+[[ $MODE == all ]] && failures=0   # the scheduled refresh opens a new cycle of attempts
+now=$(date +%s)
+if [[ $MODE == if-requested && -s $ATTEMPTS ]]; then
+  started=0
+  if [[ -s $NEWREQ ]]; then
+    read -r asked started < "$NEWREQ" || true
+    started=${started:-0}
+    if (( started >= 2 )); then
+      rm -f "$NEWREQ"
+      say "request interrupted twice; left for the scheduled refresh or a new request"
+    fi
+  fi
+  if [[ -s $NEWREQ ]] && (( now >= last + REQ_MIN_WAIT )); then
+    put "$NEWREQ" "${asked:-$now} $(( started + 1 ))"$'\n'
+  elif (( failures >= 5 || now < next )); then
+    exit 0
+  fi
+fi
+put "$RUNNING" "$START"$'\n'
+status running
+
+[[ -r "$SECRET_FILE" ]] || fail_run 0 0 "cannot read $SECRET_FILE (run wp-openspeed-secret)"
 HOST="$(printf '%s' "$SITE_URL" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')"
 PROTO="$(printf '%s' "$SITE_URL" | sed -E 's#://.*$##')"
-START="$(date -u +%FT%TZ)"
-write_status() {   # owner and permissions follow the folder (usually the web server user)
-  printf '%s\n' "$1" > "$STATUS.tmp" && chmod 644 "$STATUS.tmp" && chown --reference="$QUEUE_DIR" "$STATUS.tmp" 2>/dev/null || true
-  mv "$STATUS.tmp" "$STATUS"
-}
-write_status "$(printf '{"state":"running","start":"%s","reason":"%s"}' "$START" "$REASON")"
+# Minification: copies before the preload, so refreshed pages already point to them; and again after, because page
+# builders may rewrite their CSS while pages are rendered. A minifier failure never blocks the preload.
+minify before
 
 # The worker runs where nginx is reachable: here, or inside DOCKER_CONTAINER. It reads the secret from stdin (first
-# line), writes the curl header file with umask 077, and prints "ok errors".
+# line), writes the curl header file with umask 077, and prints "ok errors omitted html stale".
+# shellcheck disable=SC2016  # expanded by the worker shell, not here
 WORKER='set -eu
-IFS= read -r SECRET
-umask 077; HDR="$(mktemp)"; trap "rm -f \"$HDR\"" EXIT
+IFS= read -r SECRET || [ -n "$SECRET" ]   # a secret file without a final newline is fine
+umask 077; HDR="$(mktemp)"; RH="$(mktemp)"; XML="$(mktemp)"; trap "rm -f \"$HDR\" \"$RH\" \"$XML\"" EXIT
 printf "X-OpenSpeed-Refresh: %s\n" "$SECRET" > "$HDR"; unset SECRET
 g(){ curl -s -m "$TIMEOUT" -H "Host: $HOST" -H "X-Forwarded-Proto: $PROTO" -H @"$HDR" -A "openspeed-preload" "$@"; }
-locs(){ g "$ORIGIN$1" | grep -oE "<loc>[^<]+" | sed -E "s#<loc>(https?://[^/]+)?##" || true; }
+# 404/410: no sitemap (fine). 302/403 or a server/transport error on a sitemap: nothing would be refreshed, so it fails.
+smap(){ c="$(g -o "$XML" -w "%{http_code}" "$ORIGIN$1")" || return 1
+  case "$c" in 200) grep -oE "<loc>[^<]+" "$XML" | sed -E "s#<loc>(https?://[^/]+)?##" || true;; 301|404|410) :;; *) return 1;; esac; }
 LIST="/"
-TOP="$(locs /sitemap_index.xml)"; [ -n "$TOP" ] || TOP="$(locs /wp-sitemap.xml)"
+TOP="$(smap /sitemap_index.xml)" || exit 1
+if [ -z "$TOP" ]; then TOP="$(smap /wp-sitemap.xml)" || exit 1; fi
 for sm in $TOP; do
-  case "$sm" in *.xml|*.xml\?*) LIST="$LIST $sm $(locs "$sm" | grep -viE "\.(jpe?g|png|webp|avif|gif|pdf)$" || true)";; *) LIST="$LIST $sm";; esac
+  case "$sm" in
+    *.xml|*.xml\?*) sub="$(smap "$sm")" || exit 1
+      LIST="$LIST $sm $(printf "%s\n" $sub | grep -viE "\.(jpe?g|png|webp|avif|gif|pdf)$" || true)";;
+    *) LIST="$LIST $sm";;
+  esac
 done
-ok=0; err=0; n=0
+lhdr="$(printf "%s" "$CACHE_HEADER" | tr "A-Z" "a-z"):"
+ok=0; err=0; omitted=0; html=0; stale=0; n=0
 for p in $(printf "%s\n" $LIST | awk "NF && !seen[\$0]++"); do
   n=$((n+1)); [ "$n" -le "$MAX_URLS" ] || break
-  c="$(g -o /dev/null -w "%{http_code}" "$ORIGIN$p" || echo 000)"
-  case "$c" in 200|301|302|404|410) ok=$((ok+1));; *) err=$((err+1));; esac
+  : > "$RH"
+  c="$(g -o /dev/null -D "$RH" -w "%{http_code}" "$ORIGIN$p" || echo 000)"
+  cs="$(tr -d "\r" < "$RH" | awk -v h="$lhdr" "tolower(\$1) == h { s = toupper(\$2) } END { print s }")"
+  case "$cs" in HIT|STALE|UPDATING|REVALIDATED) stale=$((stale+1)); sleep "$DELAY"; continue;; esac
+  case "$c" in 302|403) omitted=$((omitted+1));; 200|301|404|410) ok=$((ok+1));; *) err=$((err+1));; esac
+  # Only HTML counts as a refreshed page ("text/html" or "text/html;..."): sitemaps, feeds or KML files do not.
+  ct="$(tr -d "\r" < "$RH" | awk "tolower(\$1) == \"content-type:\" { t = tolower(\$2) } END { print t }")"
+  case "$c:$ct" in 200:text/html|200:text/html\;*) html=$((html+1));; esac
   sleep "$DELAY"
 done
-echo "$ok $err"'
-VARS=(HOST="$HOST" PROTO="$PROTO" ORIGIN="$ORIGIN" TIMEOUT="$TIMEOUT" DELAY="$DELAY" MAX_URLS="$MAX_URLS")
+echo "$ok $err $omitted $html $stale"'
+VARS=(HOST="$HOST" PROTO="$PROTO" ORIGIN="$ORIGIN" TIMEOUT="$TIMEOUT" DELAY="$DELAY" MAX_URLS="$MAX_URLS" CACHE_HEADER="$CACHE_HEADER")
+set +e
 if [[ -n "$DOCKER_CONTAINER" ]]; then
   DOCKER_ENV=()
   for v in "${VARS[@]}"; do DOCKER_ENV+=(-e "$v"); done
-  RES="$(docker exec -i "${DOCKER_ENV[@]}" "$DOCKER_CONTAINER" sh -c "$WORKER" < "$SECRET_FILE")"
+  RES="$(docker exec -i "${DOCKER_ENV[@]}" "$DOCKER_CONTAINER" sh -c "$WORKER" < "$SECRET_FILE" 2>/dev/null)"
 else
-  RES="$(env "${VARS[@]}" sh -c "$WORKER" < "$SECRET_FILE")"
+  RES="$(env "${VARS[@]}" sh -c "$WORKER" < "$SECRET_FILE" 2>/dev/null)"
 fi
-read -r OK ERR <<<"${RES:-0 1}"
-write_status "$(printf '{"state":"ok","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d}' "$START" "$(date -u +%FT%TZ)" "$REASON" "$OK" "$ERR")"
-command -v logger >/dev/null && logger -t wp-openspeed "$MODE: refreshed=$OK errors=$ERR" || true
-echo "refreshed=$OK errors=$ERR"
+rc=$?
+set -e
+if [[ $rc -ne 0 || ! $RES =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+  fail_run 0 0 "preload did not finish (code $rc: nginx, the sitemap or the transport failed)"
+fi
+read -r OK ERR OMITTED HTML STALE <<<"$RES"
+if (( STALE > 0 )); then
+  fail_run "$OK" "$(( ERR + STALE ))" "$STALE URLs came from the old cache (does the nginx refresh secret match SECRET_FILE?)"
+fi
+if (( ERR > 0 )); then
+  fail_run "$OK" "$ERR" "some pages could not be refreshed"
+fi
+if (( HTML == 0 )); then
+  fail_run "$OK" "$ERR" "no HTML page answered 200 to the preload"
+fi
+minify after
+[[ $MIN_STATE == ok ]] && rm -f "$MINPEND"
+[[ $MIN_STATE == failed ]] && touch "$MINPEND"
+status ok "$OK" "$ERR" ""
+rm -f "$RUNNING" "$NEWREQ" "$ATTEMPTS" "$PENDING"   # only after publishing the result
+say "$MODE: refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE"
+echo "refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE"

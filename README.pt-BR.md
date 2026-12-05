@@ -43,6 +43,8 @@ Regra de desenho:
 | **Prioridade do LCP** | A primeira imagem recebe `fetchpriority="high"`. Um banner em `<picture>` recebe um `<link rel="preload">` por `media` de cada `<source>`, e o celular baixa só a imagem dele. |
 | **Limpeza** | Tira o script de emoji e a dica de DNS dele. O Heartbeat fica desligado para visitantes e a cada 60 s no painel. |
 | **Cache de página no nginx** | 10 h para páginas (10 min para 404/410). Nunca entra no cache: usuário logado, envio de formulário, URL com `?`, `/wp-admin`, login, API REST, XML-RPC, cron, feeds e carrinho, checkout e conta do WooCommerce. |
+| **CSS e JS minificados** | O esbuild (um parser de verdade) gera cópias dos CSS/JS do tema, dos plugins e do núcleo no servidor, fora do PHP-FPM, com um usuário sem privilégio (ou, no Docker, num container descartável sem rede). Cada cópia tem o hash do conteúdo no nome e as versões antigas ficam 48 h, então página em cache nunca aponta para arquivo sumido ou diferente. A cópia só é usada enquanto bate byte a byte com o original; arquivos `.min`, SRI, módulos e scripts que calculam o próprio endereço ficam com o original. |
+| **Renovação geral confiável** | Só conta como concluída quando todas as páginas da lista responderam, pelo menos uma página HTML voltou com 200 e nenhuma resposta veio do cache antigo (segredo errado é detectado). Senão, fica pendente e é repetida depois de 1, 5, 15 e 60 minutos, no máximo cinco vezes por ciclo de 8 horas; um pedido novo do WordPress ganha mais uma tentativa. Rodadas interrompidas são detectadas. O painel mostra o motivo. |
 | **Renovação ao salvar** | Salvar um post renova na hora a página dele, a inicial, a do blog, as categorias e tags e os sitemaps. Mudanças em menus, templates do Elementor, tema e Personalizar pedem uma renovação geral. |
 | **Painel** | Estado do cache, última renovação geral, lista de conferência da configuração do servidor, limpar e pré-carregar, renovar uma URL, regenerar o CSS do Elementor sem apagar arquivos, limpar o cache de objetos, prévia otimizada, opções e exclusões. Menu **Cache** na barra de administração e link **Renovar cache** na lista de posts. |
 | **Redes de segurança** | Se uma otimização falhar (limite do PCRE, exceção), sai o HTML original. `OPENSPEED_DISABLE` desliga todas as otimizações. `?openspeed-off=1` mostra uma página sem otimização. |
@@ -91,16 +93,44 @@ sudo systemctl enable --now wp-openspeed-preload.timer wp-openspeed-queue.timer
 
 - `wp-openspeed-preload.timer`: renova todas as URLs do sitemap a cada 8 horas.
 - `wp-openspeed-queue.timer`: a cada minuto, atende os pedidos feitos no WordPress (botões do painel, menus,
-  templates).
+  templates) e repete uma renovação que não terminou.
 - A tarefa lê o `sitemap_index.xml` (Yoast SEO, Rank Math) ou o `wp-sitemap.xml` (núcleo).
-- Precisa de `bash`, `curl` e `flock`.
+- Roda como root e precisa de `bash`, `curl`, `flock` e `setpriv` (util-linux).
+- Nunca grava na árvore do WordPress: o arquivo de pedido é lido e apagado **como o usuário do servidor web**
+  (`WEB_USER`), e o estado da tarefa vai para `/var/lib/wp-openspeed/status` (só o root grava; o WordPress lê). Se o
+  PHP tiver `open_basedir`, inclua `/var/lib/wp-openspeed` nele.
 
-**Docker:** quando o nginx só é alcançável pela rede do Docker, defina `DOCKER_CONTAINER` com o container do nginx.
-Os pedidos passam a rodar dentro dele, que precisa ter `curl`. Use em `QUEUE_DIR` o caminho no host do volume de
-uploads.
+**Docker:** quando o nginx só é alcançável pela rede do Docker, defina `DOCKER_CONTAINER` com o container do nginx
+(ele precisa ter `curl`). Defina `WP_CONTAINER` com o container do WordPress: o pedido passa a ser lido dentro dele,
+com `docker exec -u WEB_USER`, e `QUEUE_DIR` é o caminho dentro desse container. Monte `/var/lib/wp-openspeed` só
+leitura nos containers do WordPress e do nginx, no mesmo caminho.
 
 O segredo nunca vai para a linha de comando: a tarefa o passa pela entrada padrão e o curl lê o cabeçalho de um
 arquivo temporário privado.
+
+### 4. CSS e JS minificados (opcional)
+
+```sh
+sudo install -m 755 server/bin/wp-openspeed-minify /usr/local/bin/
+sudo install -d /usr/local/lib/wp-openspeed && sudo cp server/lib/wp-openspeed-minify.php /usr/local/lib/wp-openspeed/
+# esbuild 0.28.2 para linux-x64 (pacote npm @esbuild/linux-x64); o sha256 é conferido na instalação
+curl -fsSL https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.28.2.tgz | tar -xzO package/bin/esbuild > /tmp/esbuild
+sudo wp-openspeed-minify install /tmp/esbuild /usr/local/lib/wp-openspeed/wp-openspeed-minify.php
+sudo wp-openspeed-minify prepare
+```
+
+- O `prepare` cria `/var/lib/wp-openspeed` (root 755), com `public/` e `manifest/` do usuário do minificador e
+  `status/` do root. Pode rodar de novo sem problema.
+- **Modo servidor** (sem `WP_CONTAINER`): o php-cli roda como o usuário de sistema `wp-openspeed-min`, criado pelo
+  `prepare`, que precisa ler os arquivos do site e não consegue gravá-los.
+- **Modo Docker** (com `WP_CONTAINER`): cada rodada usa um container descartável feito da imagem do WordPress, com
+  `MIN_UID` (64990 por padrão; o `prepare` recusa um uid que seja de alguma conta do servidor), sem rede, sem
+  capacidades, com o sistema de arquivos só leitura e o site montado só leitura.
+- A tarefa de pré-carga o chama antes e depois de cada renovação geral. Se falhar, o site segue com os originais, o
+  painel avisa e ele é tentado de novo a cada 10 minutos.
+- No painel, ligue **Minificar CSS** e **Minificar JavaScript**. Outro build do esbuild (arm64): defina
+  `ESBUILD_SHA256` no `preload.conf`.
+- WordPress em subpasta fica com os originais (só a raiz do domínio é suportada).
 
 ## Configuração
 
@@ -109,6 +139,7 @@ arquivo temporário privado.
 | `OPENSPEED_REFRESH_SECRET` | nenhum | Segredo de renovação, 32+ caracteres. Sem ele, nada é renovado ao salvar. |
 | `OPENSPEED_REFRESH_BASE` | `http://127.0.0.1` | Por onde o PHP chega ao nginx dentro do servidor. |
 | `OPENSPEED_CACHE_HEADER` | `X-OpenSpeed-Cache` | Cabeçalho da resposta com o estado do cache (`HIT`, `MISS`, `BYPASS`...). |
+| `OPENSPEED_DATA_DIR` | `/var/lib/wp-openspeed` | Onde o WordPress lê o estado da tarefa de pré-carga e as cópias minificadas (só leitura). |
 | `OPENSPEED_DISABLE` | `false` | Interruptor de emergência: nenhuma otimização de HTML (o painel continua funcionando). |
 
 | Filtro / atributo | |
@@ -116,6 +147,7 @@ arquivo temporário privado.
 | `openspeed_optimize_request` | Devolva `false` para não otimizar a requisição atual. |
 | `openspeed_refresh_urls` | Altera a lista de URLs renovadas quando um post é salvo. |
 | `data-openspeed-nodelay` | Num `<script>`, deixa-o fora do adiamento. |
+| `data-openspeed-nominify` | Num `<link>` ou `<script>`, mantém o arquivo original (sem cópia minificada). |
 
 As exclusões são editadas no painel: uma por linha, um trecho do endereço, do código ou da tag, ou uma expressão
 regular entre delimitadores `#`.
@@ -125,14 +157,19 @@ regular entre delimitadores `#`.
 A pasta `tests/` tem um laboratório Docker que roda a configuração real do nginx:
 
 - WordPress com PHP-FPM atrás do nginx, usando os arquivos de `server/nginx`;
-- um container de ferramentas que roda `server/bin` (o gerador de segredo e a tarefa de pré-carga);
+- um container de ferramentas que faz o papel do servidor e roda `server/bin` como root (o gerador de segredo, a tarefa
+  de pré-carga e o minificador, no modo servidor e no modo Docker);
 - testes ponta a ponta: otimizações, regras do cache, renovação com o segredo certo e errado, o cabeçalho nunca
-  chegando ao PHP, renovação ao salvar, painel em inglês e português, tarefa de pré-carga, opções, permissões e
-  nonces.
+  chegando ao PHP, renovação ao salvar, painel em inglês e português, tarefa de pré-carga e as permissões do estado
+  dela, falhas mostradas e repetidas, cópias minificadas (a mesma página em cache passando à cópia nova, minificador
+  quebrado, os dois modos), opções, permissões e nonces;
+- `tests/preload-retries.sh`: a tarefa de pré-carga real com relógio e transporte simulados (esperas, limites, pedidos
+  novos, rodadas interrompidas, segredo errado, respostas que não são HTML).
 
 ```sh
 tests/up.sh            # precisa de Docker; http://localhost:8090
 python3 tests/e2e.py
+docker compose -f tests/docker-compose.yml exec -T tools bash /opt/repo/tests/preload-retries.sh
 docker compose -f tests/docker-compose.yml down -v
 ```
 

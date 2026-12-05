@@ -3,3 +3,4 @@ tests/.secret/
 tests/.nginx/
 __pycache__/
 *.zip
+tests/.esbuild/

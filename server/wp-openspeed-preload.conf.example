@@ -1,8 +1,20 @@
-# /etc/wp-openspeed/preload.conf (shell syntax). See server/bin/wp-openspeed-preload for every option.
+# /etc/wp-openspeed/preload.conf (shell syntax), read by wp-openspeed-preload and wp-openspeed-minify.
+# See server/bin/wp-openspeed-preload and server/bin/wp-openspeed-minify for every option.
 SITE_URL=https://example.com
 QUEUE_DIR=/var/www/html/wp-content/uploads/wp-openspeed
 ORIGIN=http://127.0.0.1
 SECRET_FILE=/etc/wp-openspeed/refresh-secret
-# Docker: nginx only on the Docker network, so the requests run inside the nginx container (it needs curl).
+DATA_DIR=/var/lib/wp-openspeed
+# The web server user: the request file is read and removed as this user (never as root).
+WEB_USER=www-data
+# Minified copies: auto = when wp-openspeed-minify is installed and prepared; 0 = never.
+#MINIFY=auto
+#WP_ROOT=/var/www/html
+
+# Docker: nginx only on the Docker network, so the requests run inside the nginx container (it needs curl), and the
+# request file is read inside the WordPress container. QUEUE_DIR and WP_ROOT are then paths inside that container,
+# and DATA_DIR must be mounted read-only in both containers at the same path.
 #DOCKER_CONTAINER=my-site-nginx-1
-#ORIGIN=http://127.0.0.1
+#WP_CONTAINER=my-site-wordpress-1
+#WEB_USER=33:33
+#MIN_UID=64990

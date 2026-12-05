@@ -10,6 +10,8 @@ defined('ABSPATH') || exit;
 final class OpenSpeed {
     const OPTION = 'openspeed_options';
     const QUEUE_DIR = 'wp-openspeed';   // inside wp-content/uploads; deny it in nginx (see server/nginx)
+    /** Public path of the minified copies (server/nginx serves DATA_DIR/public there). */
+    const MIN_URL = '/openspeed-min/';
 
     /**
      * Scripts that must not be delayed (plain substring, or a regular expression delimited by #). These defaults keep
@@ -33,7 +35,9 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
+                'minify_css' => 0, 'minify_js' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
+                'minify_exclusions' => [],
             ], is_array($saved) ? $saved : []);
         }
         return $o;
@@ -116,6 +120,10 @@ final class OpenSpeed {
             $o = self::options();
             if (!empty($o['lazyload']) || !empty($o['preload_lcp'])) {
                 $html = self::lazy_and_lcp($html);
+            }
+            // Before the script delay, which renames src to data-openspeed-src.
+            if (is_string($html) && (!empty($o['minify_css']) || !empty($o['minify_js']))) {
+                $html = self::swap_minified($html, $o);
             }
             if (is_string($html) && !empty($o['delay_js'])) {
                 $html = self::delay_scripts($html);
@@ -271,6 +279,214 @@ final class OpenSpeed {
             $html = preg_replace('#</body>#i', $js . '</body>', $html, 1);
         }
         return $html;
+    }
+
+    // ------------------------------------------------------------------ Minified copies
+    // The copies are written OUTSIDE PHP-FPM by server/bin/wp-openspeed-minify, as its own user, in DATA_DIR (default
+    // /var/lib/wp-openspeed): "public/" (served by nginx at /openspeed-min/) and "manifest/manifest.json". The web
+    // server user cannot write anywhere in that chain. Here the manifest is only READ and the URL swapped in the HTML,
+    // and only when the copy matches the original as it is now: size, date and ctime (which touch cannot forge), then
+    // the content hash. Otherwise, the original. Each version has its hash in the file name; old ones stay 48 h.
+
+    /** DATA_DIR as WordPress sees it (read only). Override with OPENSPEED_DATA_DIR in wp-config.php. */
+    public static function data_dir() {
+        return defined('OPENSPEED_DATA_DIR') ? rtrim((string) OPENSPEED_DATA_DIR, '/') : '/var/lib/wp-openspeed';
+    }
+
+    /** Path of the install on the domain ("" at the root, "/blog" in a subfolder). */
+    private static function site_base() {
+        return rtrim((string) (wp_parse_url(site_url(), PHP_URL_PATH) ?? ''), '/');
+    }
+
+    /** The whole manifest, or [] when missing, broken or made for another base. Read once per request. */
+    public static function min_manifest() {
+        static $j = null;
+        if ($j === null) {
+            $f = self::data_dir() . '/manifest/manifest.json';
+            $j = @is_readable($f) && @filesize($f) < 8388608 ? json_decode((string) @file_get_contents($f), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged -- local file, open_basedir may forbid it
+            // Root of the domain only: nginx serves /openspeed-min/ at the root and the minifier resolves CSS paths
+            // from there. WordPress in a subfolder keeps the originals instead of an untested path.
+            if (!is_array($j) || ($j['version'] ?? 0) !== 1 || !is_array($j['files'] ?? null) || self::site_base() !== '' || ($j['base'] ?? null) !== '') {
+                $j = [];
+            }
+        }
+        return $j;
+    }
+
+    private static function min_files() {
+        return self::min_manifest()['files'] ?? [];
+    }
+
+    private static function port($scheme, $port) {
+        return $port ? (int) $port : (strtolower((string) $scheme) === 'http' ? 80 : 443);
+    }
+
+    /**
+     * Path relative to the WordPress root of an address of this site, or null. An address with a host needs the same
+     * host and port as the site (the scheme's default port when omitted). A relative path without a leading "/"
+     * depends on the page it is in: left alone.
+     */
+    private static function site_rel(array $p) {
+        $home = wp_parse_url(home_url());
+        if (isset($p['host'])) {
+            if (!is_array($home) || strcasecmp($p['host'], $home['host'] ?? '') !== 0) {
+                return null;   // CDN, third parties
+            }
+            $scheme = $p['scheme'] ?? ($home['scheme'] ?? 'https');
+            if (self::port($scheme, $p['port'] ?? null) !== self::port($home['scheme'] ?? 'https', $home['port'] ?? null)) {
+                return null;
+            }
+        } elseif (($p['path'][0] ?? '') !== '/') {
+            return null;
+        }
+        $base = self::site_base();
+        $path = rawurldecode($p['path']);
+        if ($base !== '') {
+            if (strpos($path, $base . '/') !== 0) {
+                return null;
+            }
+            $path = substr($path, strlen($base));
+        }
+        $rel = ltrim($path, '/');
+        return ($rel === '' || strpos($rel, '..') !== false || strpos($rel, "\0") !== false) ? null : $rel;
+    }
+
+    /**
+     * Is the manifest copy valid for the original as it is now, and on disk? Same rule on the site and in the panel.
+     * Different size, date or ctime invalidate without reading the file; when equal, the content is still checked
+     * (sha256 of the original, first 32 hex chars, as the minifier writes in "fh"), because two writes in the same second
+     * leave size, date and ctime equal. Cached for the request only.
+     */
+    private static function copy_valid($rel, array $v) {
+        static $memo = [];
+        $key = $rel . '|' . ($v['fh'] ?? '') . '|' . ($v['file'] ?? '');
+        if (isset($memo[$key])) {
+            return $memo[$key];
+        }
+        $ok = false;
+        $orig = ABSPATH . $rel;
+        $file = (string) ($v['file'] ?? '');
+        $st = @stat($orig); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        if ($st && ($st['size'] . ':' . $st['mtime'] . ':' . $st['ctime']) === ($v['source'] ?? '')
+            && $file !== '' && strpos($file, '..') === false && @is_file(self::data_dir() . '/public/' . $file) // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            && strlen((string) ($v['fh'] ?? '')) === 32) {
+            $h = @hash_file('sha256', $orig); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            $ok = is_string($h) && hash_equals((string) $v['fh'], substr($h, 0, 32));
+        }
+        return $memo[$key] = $ok;
+    }
+
+    /** Address of the original -> address of the copy (decoded), or null. Keeps scheme, host, port and query. */
+    public static function minified_url($url) {
+        $man = self::min_files();
+        if (!$man) {
+            return null;
+        }
+        $u = html_entity_decode($url, ENT_QUOTES | ENT_HTML5);
+        $p = wp_parse_url($u);
+        if (!is_array($p) || empty($p['path']) || isset($p['fragment'])) {
+            return null;
+        }
+        $rel = self::site_rel($p);
+        if ($rel === null || !isset($man[$rel]) || self::excluded($rel, self::list_option('minify_exclusions'))) {
+            return null;
+        }
+        if (!self::copy_valid($rel, $man[$rel])) {
+            return null;
+        }
+        $pos = strpos($u, $p['path']);
+        if ($pos === false) {
+            return null;
+        }
+        $new = self::MIN_URL . str_replace('%2F', '/', rawurlencode($man[$rel]['file']));
+        return substr($u, 0, $pos) . $new . (isset($p['query']) ? '?' . $p['query'] : '');
+    }
+
+    /** Attributes of a tag, quotes respected: [lowercase name => [value, offset of the value, quote]]. */
+    private static function attributes($tag) {
+        $out = [];
+        if (preg_match_all('#\s([^\s=>"\'/]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>"\']+)))?#', $tag, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            foreach ($m as $a) {
+                $name = strtolower($a[1][0]);
+                if (isset($out[$name])) {
+                    continue;   // like the browser: the first one wins
+                }
+                foreach ([2 => '"', 3 => "'", 4 => ''] as $i => $q) {
+                    if (isset($a[$i]) && $a[$i][1] >= 0) {
+                        $out[$name] = [$a[$i][0], $a[$i][1], $q];
+                        continue 2;
+                    }
+                }
+                $out[$name] = ['', -1, ''];
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Swaps href/src of <link> and <script> of this site for the minified copy. The tag is read whole, quotes respected
+     * (a ">" inside title="A > B" does not end the tag). Left alone: tags with integrity (SRI hashes the original),
+     * type="module", rel="modulepreload" and data-openspeed-nominify.
+     */
+    private static function swap_minified($html, array $o) {
+        if (!self::min_files()) {
+            return $html;
+        }
+        $css = !empty($o['minify_css']);
+        $js = !empty($o['minify_js']);
+        return preg_replace_callback('#<(link|script)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>#i', static function ($m) use ($css, $js) {
+            $tag = $m[0];
+            $at = self::attributes(substr($tag, 1 + strlen($m[1]), -1));
+            $shift = 1 + strlen($m[1]);
+            if (isset($at['integrity']) || isset($at['data-openspeed-nominify'])
+                || strtolower(trim($at['type'][0] ?? '')) === 'module'
+                || preg_match('#(^|\s)modulepreload(\s|$)#i', $at['rel'][0] ?? '')) {
+                return $tag;
+            }
+            $name = strtolower($m[1]) === 'link' ? 'href' : 'src';
+            if (!isset($at[$name]) || $at[$name][2] === '' || $at[$name][1] < 0) {
+                return $tag;   // quoted values only
+            }
+            [$url, $pos] = $at[$name];
+            $path = (string) wp_parse_url(html_entity_decode($url, ENT_QUOTES | ENT_HTML5), PHP_URL_PATH);
+            $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+            if (!(($ext === 'css' && $css) || ($ext === 'js' && $js))) {
+                return $tag;
+            }
+            $newurl = self::minified_url($url);
+            if ($newurl === null) {
+                return $tag;
+            }
+            $pos += $shift;
+            $swapped = substr($tag, 0, $pos) . esc_attr($newurl) . substr($tag, $pos + strlen($url));
+            // The "never delay" list matches addresses (jquery.js, regexes...), and the copy's address differs
+            // (/openspeed-min/.../file.<hash>.js). So it is decided HERE, on the original address, with the same rule
+            // the delay would use; the result travels as data-openspeed-nodelay, which the delay respects.
+            if ($name === 'src' && !isset($at['data-openspeed-nodelay']) && self::excluded($url, self::list_option('delay_exclusions'))) {
+                $swapped = '<script data-openspeed-nodelay' . substr($swapped, strlen('<script'));
+            }
+            return $swapped;
+        }, $html);
+    }
+
+    /** Summary for the panel, with the same validity rule as the site. */
+    public static function minify_summary() {
+        $j = self::min_manifest();
+        if (!$j) {
+            return null;
+        }
+        $current = 0;
+        $stale = [];
+        foreach ($j['files'] as $rel => $v) {
+            if (self::copy_valid($rel, $v)) {
+                $current++;
+            } elseif (count($stale) < 10) {
+                $stale[] = $rel;
+            }
+        }
+        return ['generated' => $j['generated'] ?? '', 'summary' => $j['summary'] ?? [], 'total' => count($j['files']),
+            'current' => $current, 'stale' => $stale, 'old' => count($j['old'] ?? []),
+            'no_js' => !empty($j['no_js']), 'no_css' => !empty($j['no_css'])];
     }
 
     // ------------------------------------------------------------------ Page cache (nginx)
