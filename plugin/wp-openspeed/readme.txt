@@ -4,11 +4,11 @@ Tags: performance, cache, nginx, lazy load, delay javascript
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.1.0
+Stable tag: 1.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Front-end performance with no public endpoints: delay JavaScript, lazy load, LCP priority and an nginx page cache panel.
+Front-end performance with no public endpoints: delay JavaScript, lazy load, LCP priority, critical CSS and an nginx page cache panel.
 
 == Description ==
 
@@ -17,6 +17,7 @@ WP OpenSpeed makes WordPress pages faster without adding attack surface:
 * **Delay JavaScript** until the first visitor interaction (keyboard, mouse, touch, scroll). Scripts keep their order, run once, and code that waits for DOMContentLoaded, load or jQuery ready still runs. Tag managers run last.
 * **Lazy load** images, iframes and inline backgrounds with native browser features. The first two images, hidden iframes and your exclusions load normally.
 * **LCP priority**: the main image gets fetchpriority="high" and a preload per media query, so phones download only the mobile version.
+* **Critical CSS** per page, measured on the server in a real browser (optional, needs Docker): the first screen shows without waiting for the full CSS, and a page that changed is never served with stale critical CSS.
 * **Removes the emoji script** and **limits Heartbeat**.
 * **nginx page cache panel**: purge and preload everything, refresh one page, regenerate Elementor CSS, flush the object cache, preview the optimized page. Saving a post refreshes that page, the home page and the sitemaps right away.
 
@@ -47,6 +48,10 @@ The HTML optimizations do. The page cache panel needs nginx with the provided co
 In one autoloaded option, openspeed_options. Uninstalling the plugin removes it and the request folder.
 
 == Changelog ==
+
+= 1.2.0 =
+* Critical CSS made on the server, outside PHP-FPM (wp-openspeed-critical, a throwaway Chromium container): the first screen's rules inline, full stylesheets non-blocking, and a signature of the page, its stylesheets and early scripts so it is never stale.
+* Panel card, on/off switch and page exclusions for critical CSS; the preload job runs it before each full refresh and retries failures.
 
 = 1.1.0 =
 * Minified CSS and JS made on the server, outside PHP-FPM (wp-openspeed-minify), with hashed file names and checks that never serve a stale copy.

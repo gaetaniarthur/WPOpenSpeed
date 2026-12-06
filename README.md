@@ -63,6 +63,8 @@ flowchart LR
     T[systemd timer<br/>preload job, root] -->|reads as the web user| Q
     T -->|refreshes sitemap URLs| N
     T -->|state, minified copies| D[(/var/lib/wp-openspeed)]
+    T -->|throwaway Chromium container| C[critical CSS]
+    C --> D
     D -->|read only| WP
     D -->|/openspeed-min/| N
 ```
@@ -77,6 +79,9 @@ flowchart LR
 - **Minified CSS and JS** are made on the server, outside PHP, by a separate user that the web server cannot
   impersonate. WordPress only reads a manifest and swaps URLs; a changed file is served as the original until its new
   copy exists.
+- **Critical CSS** is measured per page in a throwaway Chromium container on the server. WordPress only reads the
+  result and inlines it while the page still matches what was measured; any change to the page, its CSS or its early
+  scripts sends the page back to its full CSS until it is measured again.
 
 ---
 
@@ -90,6 +95,7 @@ flowchart LR
 | **Clean-up** | Removes the emoji script and its DNS hint. Heartbeat is off for visitors and every 60 s in the dashboard. |
 | **nginx page cache** | 10 h for pages (10 min for 404/410). Never cached: logged-in users, form posts, URLs with `?`, `/wp-admin`, login, REST API, XML-RPC, cron, feeds and WooCommerce cart, checkout and account pages. |
 | **Minified CSS and JS** | esbuild (a real parser) makes copies of theme, plugin and core CSS/JS on the server, outside PHP-FPM, as an unprivileged user (or a throwaway container with no network in Docker). Each copy has its content hash in the name and old versions stay 48 h, so cached pages never point to a missing or different file. A copy is used only while it matches the original byte for byte; `.min` files, SRI, modules and scripts that compute their own address keep the original. |
+| **Critical CSS** | For each page, the CSS rules its first screen uses (phone and desktop, before any interaction) go inline, and the full stylesheets load without blocking, in their original place (the cascade does not change; `<noscript>` fallback). Measured in a real browser on the server, in a throwaway container with no internet access, never in PHP. A page gets it only while it is exactly the page that was measured: the content of every stylesheet and early script and the whole HTML are signed, and any change serves the full CSS and asks for a new measurement. Pages whose CSS cannot be checked (served by PHP, third party, `@import`) are left alone. |
 | **Reliable full refresh** | A refresh counts as done only when every listed page answered, at least one HTML page came back with 200 and no answer came from the old cache (a wrong secret is detected). Otherwise it stays pending and is retried after 1, 5, 15 and 60 minutes, at most five times per 8-hour cycle; a new request from WordPress gets one more attempt. Interrupted runs are detected. The panel shows the reason. |
 | **Refresh on save** | Saving a post refreshes that page, the home page, the blog page, its categories and tags, and the sitemaps, right away. Menus, Elementor templates, theme and Customizer changes request a full refresh. |
 | **Panel** | Cache status, last full refresh, server setup checklist, purge and preload, refresh one URL, regenerate Elementor CSS without deleting files, flush the object cache, optimized preview, settings and exclusions. A **Cache** menu in the admin bar and a **Refresh cache** link in the posts list. |
@@ -178,6 +184,33 @@ sudo wp-openspeed-minify prepare
   in `preload.conf`.
 - WordPress in a subfolder keeps the originals (only the root of the domain is supported).
 
+### 5. Critical CSS (optional, needs Docker)
+
+```sh
+sudo install -m 755 server/bin/wp-openspeed-critical /usr/local/bin/
+sudo wp-openspeed-critical build /path/to/WPOpenSpeed/server/critical   # image wp-openspeed-critical:<hash>, about 1 GB
+sudo wp-openspeed-critical prepare                                      # DATA_DIR/critical, owned by CRITICAL_UID
+```
+
+- The generator is Node, postcss, esbuild and Debian's Chromium, pinned in `server/critical` (base image by digest,
+  `package-lock.json`, esbuild by sha256). When Debian drops the pinned Chromium build, run `build` with
+  `CHROMIUM_VERSION=<current version>`.
+- Each run is a throwaway container: its own uid (`CRITICAL_UID`, 64991 by default, never an account of the server),
+  no capabilities, read-only root filesystem, 1 CPU and 1.2 GB of memory, only `DATA_DIR` mounted. It asks nginx for
+  each page of the sitemap (one request with a query string every 700 ms, retried on 429/5xx) and serves Chromium only
+  from those answers: Chromium has a dead proxy and every other address is aborted.
+- Network: with `DOCKER_CONTAINER` (nginx in Docker) it joins nginx's network namespace; with nginx on the host it
+  uses the host network to reach `ORIGIN`; `CRITICAL_NETWORK` and `CRITICAL_ORIGIN` pick another Docker network.
+- The preload job runs it after the minified copies and before each full refresh, so refreshed pages carry it. Only
+  pages whose signature changed are measured again. A failure never blocks the refresh: those pages keep their full
+  CSS, the panel says so and it is retried every 30 minutes.
+- A page whose critical CSS no longer matches (edited content, a changed stylesheet) is served with its full CSS and
+  recorded; the preload job turns those records into a full refresh, at most once every `CRITICAL_INTERVAL` (30 min).
+- In the panel, turn on **Critical CSS**. Pages can be excluded by path, and a single stylesheet with
+  `data-openspeed-nocritical`. Measured on a production Elementor site: about 16% faster First and Largest Contentful
+  Paint on a throttled mobile Lighthouse run, with pixel-identical first screens.
+- WordPress in a subfolder keeps the full CSS (only the root of the domain is supported).
+
 ## Configuration
 
 | Constant (`wp-config.php`) | Default | |
@@ -194,6 +227,8 @@ sudo wp-openspeed-minify prepare
 | `openspeed_refresh_urls` | Change the list of URLs refreshed when a post is saved. |
 | `data-openspeed-nodelay` | On a `<script>`, keeps it out of the delay. |
 | `data-openspeed-nominify` | On a `<link>` or `<script>`, keeps the original file (no minified copy). |
+| `data-openspeed-nocritical` | On a stylesheet `<link>`, keeps it blocking (no critical CSS for it). |
+| `?openspeed-nocritical=1` | Shows a page without critical CSS, with the marker the generator reads (state, signature, sheets). |
 
 Exclusions are edited in the panel: one per line, a substring of the address, code or tag, or a regular expression
 between `#` delimiters.
@@ -204,11 +239,13 @@ The `tests/` folder holds a Docker lab that runs the real nginx configuration:
 
 - WordPress with PHP-FPM behind nginx, using the files from `server/nginx`;
 - a tools container that plays the server and runs `server/bin` as root (the secret generator, the preload job and the
-  minifier, in server mode and in Docker mode);
+  minifier, in server mode and in Docker mode, and the critical CSS generator);
 - end-to-end tests: optimizations, cache rules, refresh with the right or wrong secret, the header never reaching
   PHP, refresh on save, the panel in English and Portuguese, the preload job and its state permissions, failures shown
-  and retried, minified copies (same cached page moving to the new copy, broken minifier, both modes), settings,
-  permissions and nonces;
+  and retried, minified copies (same cached page moving to the new copy, broken minifier, both modes), critical CSS
+  (first screen with only the critical CSS pixel-identical to the full page on phone and desktop, a changed stylesheet
+  never served stale, requests limited in time, exclusions, unverifiable pages, a broken generator and its recovery,
+  file owners), settings, permissions and nonces;
 - `tests/preload-retries.sh`: the real preload job with a fake clock and fake transport (waits, limits, new requests,
   interrupted runs, wrong secret, non-HTML answers).
 
@@ -242,6 +279,7 @@ no public route, no remote download, nothing written to the web root. Security i
 
 - More page builders and themes covered by the default exclusions.
 - Packaging helpers (a release zip, a container image for the lab).
+- Remove unused CSS (per page, like critical CSS, measured on the server).
 - Optional purge of single URLs from a CDN.
 - More translations.
 

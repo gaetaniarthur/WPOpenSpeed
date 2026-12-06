@@ -44,6 +44,7 @@ Regra de desenho:
 | **Limpeza** | Tira o script de emoji e a dica de DNS dele. O Heartbeat fica desligado para visitantes e a cada 60 s no painel. |
 | **Cache de página no nginx** | 10 h para páginas (10 min para 404/410). Nunca entra no cache: usuário logado, envio de formulário, URL com `?`, `/wp-admin`, login, API REST, XML-RPC, cron, feeds e carrinho, checkout e conta do WooCommerce. |
 | **CSS e JS minificados** | O esbuild (um parser de verdade) gera cópias dos CSS/JS do tema, dos plugins e do núcleo no servidor, fora do PHP-FPM, com um usuário sem privilégio (ou, no Docker, num container descartável sem rede). Cada cópia tem o hash do conteúdo no nome e as versões antigas ficam 48 h, então página em cache nunca aponta para arquivo sumido ou diferente. A cópia só é usada enquanto bate byte a byte com o original; arquivos `.min`, SRI, módulos e scripts que calculam o próprio endereço ficam com o original. |
+| **CSS crítico** | Em cada página, as regras de CSS que a primeira tela usa (celular e computador, antes de qualquer interação) vão dentro do HTML, e as folhas completas carregam sem bloquear, no lugar original (a cascata não muda; `<noscript>` de reserva). Medido num navegador de verdade no servidor, num container descartável sem acesso à internet, nunca no PHP. A página só o recebe enquanto é exatamente a página medida: o conteúdo de cada folha e de cada script que roda cedo e o HTML inteiro entram numa assinatura, e qualquer mudança serve o CSS completo e pede uma nova medição. Páginas com CSS que não dá para conferir (servido pelo PHP, de terceiros, `@import`) ficam como estão. |
 | **Renovação geral confiável** | Só conta como concluída quando todas as páginas da lista responderam, pelo menos uma página HTML voltou com 200 e nenhuma resposta veio do cache antigo (segredo errado é detectado). Senão, fica pendente e é repetida depois de 1, 5, 15 e 60 minutos, no máximo cinco vezes por ciclo de 8 horas; um pedido novo do WordPress ganha mais uma tentativa. Rodadas interrompidas são detectadas. O painel mostra o motivo. |
 | **Renovação ao salvar** | Salvar um post renova na hora a página dele, a inicial, a do blog, as categorias e tags e os sitemaps. Mudanças em menus, templates do Elementor, tema e Personalizar pedem uma renovação geral. |
 | **Painel** | Estado do cache, última renovação geral, lista de conferência da configuração do servidor, limpar e pré-carregar, renovar uma URL, regenerar o CSS do Elementor sem apagar arquivos, limpar o cache de objetos, prévia otimizada, opções e exclusões. Menu **Cache** na barra de administração e link **Renovar cache** na lista de posts. |
@@ -132,6 +133,34 @@ sudo wp-openspeed-minify prepare
   `ESBUILD_SHA256` no `preload.conf`.
 - WordPress em subpasta fica com os originais (só a raiz do domínio é suportada).
 
+### 5. CSS crítico (opcional, precisa de Docker)
+
+```sh
+sudo install -m 755 server/bin/wp-openspeed-critical /usr/local/bin/
+sudo wp-openspeed-critical build /caminho/para/WPOpenSpeed/server/critical   # imagem wp-openspeed-critical:<hash>, cerca de 1 GB
+sudo wp-openspeed-critical prepare                                           # DATA_DIR/critical, do CRITICAL_UID
+```
+
+- O gerador é Node, postcss, esbuild e o Chromium do Debian, fixados em `server/critical` (imagem base por digest,
+  `package-lock.json`, esbuild por sha256). Quando o Debian tirar o build fixado do Chromium, rode o `build` com
+  `CHROMIUM_VERSION=<versão atual>`.
+- Cada rodada é um container descartável: uid próprio (`CRITICAL_UID`, 64991 por padrão, nunca uma conta do
+  servidor), sem capacidades, sistema de arquivos só leitura, 1 CPU e 1,2 GB de memória, só o `DATA_DIR` montado. Ele
+  pede ao nginx cada página do sitemap (um pedido com query a cada 700 ms, repetido em 429/5xx) e serve o Chromium só
+  com essas respostas: o Chromium tem um proxy inexistente e qualquer outro endereço é abortado.
+- Rede: com `DOCKER_CONTAINER` (nginx no Docker) ele entra no namespace de rede do nginx; com o nginx no host, usa a
+  rede do host para chegar ao `ORIGIN`; `CRITICAL_NETWORK` e `CRITICAL_ORIGIN` escolhem outra rede Docker.
+- A tarefa de pré-carga o roda depois das cópias minificadas e antes de cada renovação geral, para as páginas
+  renovadas já saírem com ele. Só as páginas cuja assinatura mudou são medidas de novo. Falha nunca impede a
+  renovação: essas páginas ficam com o CSS completo, o painel avisa e ele é tentado de novo a cada 30 minutos.
+- Página cujo CSS crítico não bate mais (conteúdo editado, folha alterada) sai com o CSS completo e fica registrada; a
+  tarefa de pré-carga transforma esses registros numa renovação geral, no máximo uma vez a cada `CRITICAL_INTERVAL`
+  (30 min).
+- No painel, ligue **CSS crítico**. Páginas podem ser excluídas pelo caminho, e uma folha específica com
+  `data-openspeed-nocritical`. Medido num site Elementor em produção: First e Largest Contentful Paint cerca de 16%
+  mais rápidos no Lighthouse de celular com rede e CPU limitadas, com a primeira tela idêntica pixel a pixel.
+- WordPress em subpasta fica com o CSS completo (só a raiz do domínio é suportada).
+
 ## Configuração
 
 | Constante (`wp-config.php`) | Padrão | |
@@ -148,6 +177,8 @@ sudo wp-openspeed-minify prepare
 | `openspeed_refresh_urls` | Altera a lista de URLs renovadas quando um post é salvo. |
 | `data-openspeed-nodelay` | Num `<script>`, deixa-o fora do adiamento. |
 | `data-openspeed-nominify` | Num `<link>` ou `<script>`, mantém o arquivo original (sem cópia minificada). |
+| `data-openspeed-nocritical` | Num `<link>` de folha de estilo, mantém ela bloqueando (sem CSS crítico para ela). |
+| `?openspeed-nocritical=1` | Mostra a página sem CSS crítico, com o marcador que o gerador lê (estado, assinatura, folhas). |
 
 As exclusões são editadas no painel: uma por linha, um trecho do endereço, do código ou da tag, ou uma expressão
 regular entre delimitadores `#`.
@@ -158,11 +189,13 @@ A pasta `tests/` tem um laboratório Docker que roda a configuração real do ng
 
 - WordPress com PHP-FPM atrás do nginx, usando os arquivos de `server/nginx`;
 - um container de ferramentas que faz o papel do servidor e roda `server/bin` como root (o gerador de segredo, a tarefa
-  de pré-carga e o minificador, no modo servidor e no modo Docker);
+  de pré-carga e o minificador, no modo servidor e no modo Docker, e o gerador de CSS crítico);
 - testes ponta a ponta: otimizações, regras do cache, renovação com o segredo certo e errado, o cabeçalho nunca
   chegando ao PHP, renovação ao salvar, painel em inglês e português, tarefa de pré-carga e as permissões do estado
   dela, falhas mostradas e repetidas, cópias minificadas (a mesma página em cache passando à cópia nova, minificador
-  quebrado, os dois modos), opções, permissões e nonces;
+  quebrado, os dois modos), CSS crítico (primeira tela só com o CSS crítico idêntica pixel a pixel à página completa,
+  no celular e no computador, folha alterada nunca servida velha, pedidos limitados no tempo, exclusões, páginas que
+  não dá para conferir, gerador quebrado e a recuperação, donos dos arquivos), opções, permissões e nonces;
 - `tests/preload-retries.sh`: a tarefa de pré-carga real com relógio e transporte simulados (esperas, limites, pedidos
   novos, rodadas interrompidas, segredo errado, respostas que não são HTML).
 

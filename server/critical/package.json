@@ -1,0 +1,12 @@
+{
+  "name": "wp-openspeed-critical",
+  "private": true,
+  "type": "module",
+  "description": "WP OpenSpeed critical CSS generator (runs in a throwaway container)",
+  "license": "GPL-2.0-or-later",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "postcss": "8.5.34",
+    "puppeteer-core": "24.43.1"
+  }
+}

@@ -1,6 +1,6 @@
 # WP OpenSpeed test lab: WordPress (PHP-FPM) behind nginx with the page cache from server/nginx, plus a tools
-# container that plays the server: it runs server/bin as root (secret generator, preload job, minifier), with php-cli
-# for the server mode of the minifier and the Docker CLI for its Docker mode. DATA_DIR is the "data" volume, mounted
+# container that plays the server: it runs server/bin as root (secret generator, preload job, minifier, critical CSS),
+# with php-cli for the server mode of the minifier and the Docker CLI for its Docker mode and the critical CSS generator. DATA_DIR is the "data" volume, mounted
 # read-only in WordPress and nginx at the same path. Local only: http://localhost:8090
 # Start with tests/up.sh; run tests/e2e.py; stop with: docker compose -f tests/docker-compose.yml down -v
 name: openspeed-lab
@@ -51,6 +51,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment: {SITE_URL: "http://localhost:8090", ORIGIN: "http://nginx", QUEUE_DIR: "/var/www/html/wp-content/uploads/wp-openspeed",
                   SECRET_FILE: "/etc/wp-openspeed/refresh-secret", DELAY: "0", WEB_USER: "33:33",
-                  MINIFY_BIN: "/opt/repo/server/bin/wp-openspeed-minify", LIB_MOUNT: "type=volume,source=openspeed-lab_lib,target=/opt/wp-openspeed,readonly"}
+                  MINIFY_BIN: "/opt/repo/server/bin/wp-openspeed-minify", LIB_MOUNT: "type=volume,source=openspeed-lab_lib,target=/opt/wp-openspeed,readonly",
+                  CRITICAL_BIN: "/opt/repo/server/bin/wp-openspeed-critical", CRITICAL_NETWORK: "openspeed-lab_default", CRITICAL_ORIGIN: "http://nginx",
+                  CRITICAL_DATA_MOUNT: "type=volume,source=openspeed-lab_data,target=/data"}
     entrypoint: ["sh", "-c", "apk add --no-cache bash curl flock coreutils procps setpriv php83 php83-posix docker-cli >/dev/null && ln -sf /usr/bin/php83 /usr/bin/php && sleep infinity"]
 volumes: {wp: {}, data: {}, lib: {}}

@@ -43,4 +43,7 @@ wp config set OPENSPEED_REFRESH_BASE http://nginx >/dev/null
 # Minifier, server mode (php as the system user wp-openspeed-min inside tools): installed and prepared.
 docker compose exec -T tools bash /opt/repo/server/bin/wp-openspeed-minify install /opt/esbuild/esbuild >/dev/null
 docker compose exec -T tools bash /opt/repo/server/bin/wp-openspeed-minify prepare >/dev/null
+# Critical CSS generator: the image (Chromium, about 1 GB; a minute the first time) and DATA_DIR/critical.
+docker compose exec -T tools bash /opt/repo/server/bin/wp-openspeed-critical build /opt/repo/server/critical >/dev/null
+docker compose exec -T tools bash /opt/repo/server/bin/wp-openspeed-critical prepare >/dev/null
 echo "lab up: http://localhost:8090 (admin; password in tests/.env)"

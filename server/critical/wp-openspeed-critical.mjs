@@ -1,0 +1,383 @@
+// WP OpenSpeed critical CSS generator. Runs in a throwaway container (server/bin/wp-openspeed-critical), never in PHP-FPM.
+//
+//   node wp-openspeed-critical.mjs --origin=http://127.0.0.1 --site=https://example.com --out=/data/critical
+//                                  [--page=/path/ ...] [--force]
+//
+// For each page (the site's sitemap, or --page): asks nginx for the HTML with ?openspeed-nocritical=1. With that
+// parameter the plugin returns the page as it is served today (minified copies, delayed scripts), without the critical
+// CSS, plus a marker with the state (on, off, excluded, unverifiable), the page signature and the list of stylesheets
+// that may get critical CSS. Which sheets qualify and the signature come ONLY from the plugin; nothing is decided twice.
+//
+// A page that is on and has a new signature is opened in Chromium (phone 412x915 and desktop 1366x900, before any
+// interaction) and, for each listed sheet, the rules whose selector matches an element of the first screen (plus a
+// 400 px margin) are kept. Everything Chromium asks for comes from nginx through this process (nothing goes out to
+// the internet: other addresses are aborted and Chromium uses a dead proxy). Result: pages/<sha256(path)>.json,
+// written atomically. The plugin uses it only while the page has the same signature and the same sheets.
+import puppeteer from 'puppeteer-core';
+import postcss from 'postcss';
+import { transformSync } from 'esbuild';
+import { createHash } from 'node:crypto';
+import http from 'node:http';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+
+const VERSION = 1;
+const PARAM = 'openspeed-nocritical=1';
+const DELAYED = 'text/openspeed-delayed';   // type of the scripts the plugin delays until the first interaction
+const MARGIN = 400;                          // px below the first screen that also count
+const MAX_CSS = 400 * 1024;                  // critical CSS larger than this: the page gets none (something went wrong)
+const MAX_HTML = 8 * 1024 * 1024;
+const VIEWPORTS = {
+  phone: { width: 412, height: 915, deviceScaleFactor: 1, isMobile: true, hasTouch: true },
+  desktop: { width: 1366, height: 900, deviceScaleFactor: 1 },
+};
+const TARGET = ['chrome58', 'edge18', 'firefox57', 'safari11', 'ios11'];   // the same as the minifier
+const SAFE_MEDIA = /^[\w\s(),:.\/-]{1,200}$/;
+
+function die(msg) { console.error(`wp-openspeed-critical: ${msg}`); process.exit(2); }
+const arg = { page: [], force: false };
+for (const a of process.argv.slice(2)) {
+  const m = a.match(/^--(origin|site|out|page)=(.*)$/s);
+  if (m) { if (m[1] === 'page') arg.page.push(m[2]); else arg[m[1]] = m[2]; }
+  else if (a === '--force') arg.force = true;
+  else die(`unknown argument: ${a}`);
+}
+if (!arg.origin || !arg.site || !arg.out) die('usage: --origin=<nginx> --site=<public address> --out=<folder> [--page=/x/] [--force]');
+if (process.getuid?.() === 0) die('refused: does not run as root');
+const SITE = new URL(arg.site), ORIGIN = new URL(arg.origin);
+if (SITE.pathname !== '/' || SITE.search) die('--site must be the root of the domain');
+const PAGES_DIR = `${arg.out}/pages`;
+mkdirSync(PAGES_DIR, { recursive: true, mode: 0o755 });
+
+const st = { pages: 0, built: 0, kept: 0, off: 0, excluded: 0, unverifiable: 0, no_sheets: 0, failures: 0, removed: 0, bytes: 0 };
+const unverifiable = [];
+const errors = [];
+const log = m => console.error(`wp-openspeed-critical: ${m}`);
+
+// ---------- Network: everything of the site comes from nginx (Host and scheme of the public address), once per run ----------
+// node:http and not fetch: Node's fetch drops the Host header (forbidden by the spec), and WordPress would redirect
+// to the canonical domain.
+const memo = new Map();
+function request(path) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: ORIGIN.hostname, port: ORIGIN.port || 80, path, timeout: 30000,
+      headers: { host: SITE.host, 'x-forwarded-proto': SITE.protocol.replace(':', ''), 'user-agent': 'openspeed-critical', 'accept-encoding': 'identity' } }, res => {
+      const parts = []; let n = 0;
+      res.on('data', d => { n += d.length; if (n > 32 * 1024 * 1024) { req.destroy(new Error('response too large')); } else parts.push(d); });
+      res.on('end', () => resolve({ status: res.statusCode, type: String(res.headers['content-type'] || 'application/octet-stream'), body: Buffer.concat(parts),
+        retry: Number(res.headers['retry-after']) || 0 }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timed out')));
+    req.on('error', reject);
+  });
+}
+// Requests with a query string go to PHP, and nginx setups often rate limit them (429). At most one such request every
+// QUERY_PAUSE_MS, and 429/502/503/504 or a network error are retried (up to 4 times, honoring Retry-After). Still
+// failing, the failure is marked transient: an existing critical file is then kept (see below).
+const QUERY_PAUSE_MS = Number(process.env.OPENSPEED_QUERY_PAUSE_MS || 700);
+let lastQuery = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function paced(path) {
+  let r = null;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    if (path.includes('?')) {
+      const wait = lastQuery + QUERY_PAUSE_MS - Date.now();
+      if (wait > 0) await sleep(wait);
+      lastQuery = Date.now();
+    }
+    try { r = await request(path); } catch (e) { r = { status: 0, error: String(e?.message || e) }; }
+    if (![0, 429, 502, 503, 504].includes(r.status)) return r;
+    await sleep(Math.min(30000, Math.max((r.retry || 0) * 1000, 2000 * attempt)));
+  }
+  r.transient = true;
+  return r;
+}
+function fromSite(url) {
+  const u = new URL(url);
+  if (u.origin !== SITE.origin) return Promise.resolve(null);
+  if (!memo.has(u.href)) memo.set(u.href, paced(u.pathname + u.search));
+  return memo.get(u.href);
+}
+
+async function pageList() {
+  if (arg.page.length) return arg.page;
+  const locs = async path => {
+    // With the parameter: outside the nginx cache (a cached sitemap may predate a new page).
+    const r = await fromSite(new URL(`${path}?${PARAM}`, SITE).href);
+    // Like the preload job: 301 (WordPress redirects sitemap_index.xml to wp-sitemap.xml), 404 and 410 = no sitemap here.
+    if (!r || [301, 404, 410].includes(r.status)) return null;
+    if (r.status !== 200) throw new Error(`sitemap ${path}: HTTP ${r.status || r.error}`);
+    return [...r.body.toString('utf8').matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)].map(m => m[1].replace(/&amp;/g, '&'));
+  };
+  const all = ['/'];
+  let index = await locs('/sitemap_index.xml');
+  if (index === null) index = await locs('/wp-sitemap.xml');
+  for (const sm of index || []) {
+    // The same host is enough: the sitemap may say http:// behind a proxy that terminates TLS.
+    const s = new URL(sm);
+    if (s.host !== SITE.host) continue;
+    for (const p of (await locs(s.pathname)) || []) {
+      const u = new URL(p);
+      if (u.host === SITE.host && !u.search && !/\.(jpe?g|png|webp|gif|avif|svg|pdf|xml|kml)$/i.test(u.pathname)) all.push(u.pathname);
+    }
+  }
+  return [...new Set(all)];
+}
+
+const fileOf = path => `${createHash('sha256').update(path).digest('hex').slice(0, 32)}.json`;
+function write(file, obj) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj), { mode: 0o644 });
+  renameSync(tmp, file);
+}
+function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } }
+function remove(file) { try { if (existsSync(file)) unlinkSync(file); } catch { /* keep going */ } }
+
+// ---------- CSS ----------
+// Elementor placeholders ("text-align:{{VALUE}}") and empty rules without a selector ("}{}") in ORIGINAL files (with
+// minification off; the minifier already removes them): browsers drop those declarations, postcss rejects the file.
+// Same rule as the minifier: removed only outside strings and comments. Used only when postcss rejects the file.
+function withoutPlaceholders(css) {
+  const kept = [];
+  const masked = css.replace(/\x01/g, '').replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\*[\s\S]*?\*\//g, x => { kept.push(x); return `\x01${kept.length - 1}\x01`; });
+  const clean = masked
+    .replace(/(?<=[{;])\s*-?[A-Za-z][\w-]*\s*:[^;{}\x01]*\{\{[A-Z_]+\}\}(?:[^;{}\x01]|\{\{[A-Z_]+\}\})*(?:;|(?=\}))/g, '')
+    .replace(/(?<=\})\s*\{\s*\}|^\s*\{\s*\}/g, '');
+  return clean.replace(/\x01(\d+)\x01/g, (_, i) => kept[Number(i)]);
+}
+function parseCss(text) {
+  try { return postcss.parse(text, { from: undefined }); }
+  catch { return postcss.parse(withoutPlaceholders(text), { from: undefined }); }
+}
+
+// States and pseudo-elements are left out of the "matches some element" test only; the kept rule stays whole.
+const DYNAMIC = /::?(?:-(?:webkit|moz|ms|o)-[\w-]+|hover|focus(?:-visible|-within)?|active|visited|target|before|after|first-letter|first-line|marker|placeholder(?:-shown)?|selection|backdrop|file-selector-button|any-link|link|autofill)(?![\w-])(?:\([^()]*\))?/gi;
+function forTest(sel) {
+  let s = sel.replace(DYNAMIC, '').trim();
+  if (s === '' || /[>+~]$/.test(s)) s += ' *';
+  return s;
+}
+const inKeyframes = r => r.parent?.type === 'atrule' && /keyframes$/i.test(r.parent.name);
+// A relative url() is made root-relative (the <style> lives in the HTML, in another folder).
+function absolute(value, base) {
+  return value.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (t, q, u) => {
+    if (/^(data:|https?:|\/|#|about:|blob:)/i.test(u.trim())) return t;
+    const x = new URL(u.trim(), base);
+    return `url(${q}${x.pathname}${x.search}${x.hash}${q})`;
+  });
+}
+
+function criticalOf(sheet, matched, selectors, fonts) {
+  const r = sheet.root.clone();
+  r.walkRules(x => {
+    if (inKeyframes(x)) return;
+    if (!x.selectors.some(s => matched.has(selectors.get(forTest(s))))) x.remove();
+  });
+  const used = [];
+  r.walkDecls(d => { if (/^(font|font-family|animation|animation-name)$/i.test(d.prop) || d.prop.startsWith('--')) used.push(d.value.toLowerCase()); });
+  const cited = n => { n = n.replace(/^['"]|['"]$/g, '').trim().toLowerCase(); return n !== '' && used.some(v => v.includes(n)); };
+  r.walkAtRules(a => {
+    // @font-face: only the faces whose file the browser downloaded while building the page.
+    if (/^font-face$/i.test(a.name)) {
+      let src = ''; a.walkDecls('src', d => { src += d.value; });
+      const urls = [...src.matchAll(/url\(\s*['"]?([^'")]+)/gi)].map(x => { try { return new URL(x[1], sheet.base).pathname; } catch { return ''; } });
+      if (!urls.some(u => fonts.has(u))) a.remove();
+    } else if (/keyframes$/i.test(a.name)) { if (!cited(a.params)) a.remove(); }
+    else if (/^(charset|import)$/i.test(a.name)) a.remove();   // @import in the middle of a <style> does not apply
+  });
+  let changed = true;
+  while (changed) { changed = false; r.walkAtRules(a => { if (a.nodes && a.nodes.length === 0) { a.remove(); changed = true; } }); }
+  r.walkDecls(d => { if (/url\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
+  let css = r.toString().trim();
+  if (!css) return '';
+  css = transformSync(css, { loader: 'css', minify: true, target: TARGET, logLevel: 'silent', charset: 'utf8' }).code.trim();
+  if (sheet.media !== 'all') css = `@media ${sheet.media}{${css}}`;
+  return css;
+}
+
+// ---------- Browser ----------
+const browser = await puppeteer.launch({
+  executablePath: process.env.OPENSPEED_CHROME,
+  headless: 'shell',
+  // --no-sandbox: the container cannot create namespaces (no capabilities, no-new-privileges, default seccomp); the
+  // isolation is the throwaway container itself. It only opens pages of the site, served by this process.
+  args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars', '--no-first-run',
+    '--proxy-server=127.0.0.1:9', '--disable-background-networking', '--disable-component-update',
+    '--disable-domain-reliability', '--disable-sync', '--metrics-recording-only', '--mute-audio'],
+});
+
+// A page that, in the browser, uses a sheet or loads a file the plugin did not check (inserted by a script, imported
+// by another sheet, fetched): it gets no critical CSS, like the pages the plugin already marks unverifiable.
+class Unverifiable extends Error {}
+
+async function measure(html, path, selectors, checked) {
+  const matched = new Set(), fonts = new Set();
+  // What a script asks for while loading (imported module, import(), inserted script or sheet, fetch, XHR) is not in
+  // the HTML and the signature does not cover it. Every request of these kinds must be in the plugin's checked list.
+  const CHECKED_TYPES = new Set(['script', 'stylesheet', 'fetch', 'xhr', 'eventsource', 'websocket']);
+  const requested = [];
+  for (const vp of Object.values(VIEWPORTS)) {
+    const ctx = await browser.createBrowserContext();
+    try {
+      const pg = await ctx.newPage();
+      await pg.setViewport(vp);
+      // The first screen is the one BEFORE any interaction: the plugin's delayed scripts run only on keyboard, mouse,
+      // touch or wheel. Headless Chromium may synthesize a mouse move on its own; those events stop here, before any
+      // listener of the page (capture phase on the window, registered before everything else).
+      await pg.evaluateOnNewDocument(() => {
+        for (const e of ['keydown', 'mousedown', 'mousemove', 'touchmove', 'touchstart', 'touchend', 'wheel', 'pointerdown', 'pointermove']) {
+          window.addEventListener(e, ev => ev.stopImmediatePropagation(), { capture: true, passive: true });
+        }
+      });
+      await pg.setRequestInterception(true);
+      pg.on('request', async req => {
+        try {
+          const u = req.url();
+          if (u.startsWith('data:')) return req.continue();
+          if (CHECKED_TYPES.has(req.resourceType()) && !req.isNavigationRequest()) requested.push(u);
+          if (!['GET', 'HEAD'].includes(req.method())) return req.abort();
+          if (req.isNavigationRequest() && req.frame() === pg.mainFrame()) {
+            return new URL(u).origin === SITE.origin ? req.respond({ status: 200, contentType: 'text/html; charset=UTF-8', body: html }) : req.abort();
+          }
+          const r = await fromSite(u);   // null = another domain (analytics, fonts CDN...): aborted
+          if (!r || !r.status) return req.abort();
+          return req.respond({ status: r.status, contentType: r.type, body: r.body });
+        } catch { try { await req.abort(); } catch { /* already handled */ } }
+      });
+      await pg.goto(new URL(path, SITE).href, { waitUntil: 'networkidle0', timeout: 60000 });
+      await pg.evaluate(() => document.fonts.ready);
+      await sleep(300);
+      const idx = await pg.evaluate((sels, margin) => {
+        scrollTo(0, 0);
+        const H = innerHeight + margin, seen = new Map();
+        // No box (display:none, empty): counts by the position of the first ancestor with a box. Rules that hide
+        // things at the top are critical too.
+        const above = el => {
+          if (seen.has(el)) return seen.get(el);
+          let e = el, r = null;
+          while (e) { r = e.getBoundingClientRect(); if (r.width || r.height || e === document.documentElement) break; e = e.parentElement; }
+          const v = !e || r.top < H; seen.set(el, v); return v;
+        };
+        const out = [];
+        sels.forEach((s, i) => {
+          let els;
+          try { els = document.querySelectorAll(s); } catch { out.push(i); return; }   // Chromium does not parse it: kept
+          for (const el of els) if (above(el)) { out.push(i); break; }
+        });
+        return out;
+      }, [...selectors.keys()], MARGIN);
+      idx.forEach(i => matched.add(i));
+      const usedSheets = await pg.evaluate(() => {
+        const out = [];
+        const walk = f => { if (f.href) out.push(f.href); let rs = []; try { rs = [...f.cssRules]; } catch { /* other origin */ }
+          for (const r of rs) if (r.styleSheet) walk(r.styleSheet); };
+        for (const f of document.styleSheets) walk(f);
+        return out;
+      });
+      const odd = usedSheets.find(u => !checked.has(u));
+      if (odd) throw new Unverifiable(`sheet used in the browser and not checked by the plugin: ${odd.slice(0, 160)}`);
+      const req = requested.find(u => !checked.has(u));
+      if (req) throw new Unverifiable(`file requested while loading and not checked by the plugin: ${req.slice(0, 160)}`);
+      // No delayed script may have run during the measurement (it would be the state after the interaction).
+      const left = await pg.evaluate(t => document.querySelectorAll(`script[type="${t}"]`).length, DELAYED);
+      const inHtml = (html.match(new RegExp(`type=["']${DELAYED.replace('/', '\\/')}["']`, 'g')) || []).length;
+      if (left !== inHtml) throw new Error(`delayed scripts ran during the measurement (${inHtml - left})`);
+      const names = await pg.evaluate(() => performance.getEntriesByType('resource').map(e => e.name).filter(n => /\.(woff2?|ttf|otf|eot)(\?|#|$)/i.test(n)));
+      for (const n of names) fonts.add(new URL(n).pathname);
+    } finally { await ctx.close(); }
+  }
+  return { matched, fonts };
+}
+
+// Marker the plugin adds with ?openspeed-nocritical=1: <!--openspeed-critical BASE64(JSON)-->
+function marker(html) {
+  const m = html.match(/<!--openspeed-critical ([A-Za-z0-9+/=]+)-->/);
+  if (!m) return null;
+  try { return JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')); } catch { return null; }
+}
+
+async function processPage(path) {
+  const file = `${PAGES_DIR}/${fileOf(path)}`;
+  const r = await fromSite(new URL(`${path}?${PARAM}`, SITE).href);
+  if (!r || r.status !== 200 || !/^text\/html(;|$)/i.test(r.type)) { const e = new Error(`HTTP ${r?.status || r?.error}`); e.transient = !!r?.transient; throw e; }
+  if (r.body.length > MAX_HTML) throw new Error('HTML too large');
+  const html = r.body.toString('utf8');
+  const mk = marker(html);
+  if (!mk || mk.version !== VERSION || typeof mk.state !== 'string') throw new Error('page without the plugin marker (WP OpenSpeed inactive or older than 1.2?)');
+  if (mk.state !== 'on') {
+    remove(file);
+    // A sheet that cannot be checked (CSS served by PHP, third party, with @import): no critical CSS.
+    if (mk.state === 'unverifiable') { st.unverifiable++; unverifiable.push(`${path}: ${String(mk.reason || '').slice(0, 160)}`); }
+    else st[mk.state === 'excluded' ? 'excluded' : 'off']++;
+    return;
+  }
+  if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets)) throw new Error('invalid marker');
+  if (!mk.sheets.length) { remove(file); st.no_sheets++; return; }
+  const current = readJson(file);
+  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path) { st.kept++; return; }
+
+  // Sheets: the text comes from nginx (the same file a visitor downloads).
+  const sheets = [];
+  const selectors = new Map();
+  for (const f of mk.sheets) {
+    if (typeof f.href !== 'string' || typeof f.media !== 'string' || !SAFE_MEDIA.test(f.media)) throw new Error('invalid sheet in the marker');
+    const url = new URL(f.href, new URL(path, SITE));
+    const c = await fromSite(url.href);
+    if (!c || c.status !== 200) { const e = new Error(`sheet ${url.pathname}: HTTP ${c?.status || c?.error || 'other domain'}`); e.transient = !!c?.transient; throw e; }
+    const root = parseCss(c.body.toString('utf8'));
+    root.walkRules(x => {
+      if (inKeyframes(x)) return;
+      for (const s of x.selectors) { const t = forTest(s); if (!selectors.has(t)) selectors.set(t, selectors.size); }
+    });
+    sheets.push({ href: f.href, media: f.media, root, base: url.href });
+  }
+  const checked = new Set([...(Array.isArray(mk.all) ? mk.all : []), ...(Array.isArray(mk.scripts) ? mk.scripts : [])]
+    .map(h => { try { return new URL(h, new URL(path, SITE)).href; } catch { return ''; } }));
+  let m;
+  try { m = await measure(html, path, selectors, checked); }
+  catch (e) {
+    if (!(e instanceof Unverifiable)) throw e;
+    remove(file); st.unverifiable++; unverifiable.push(`${path}: ${e.message}`);
+    return;
+  }
+  const out = sheets.map(s => ({ href: s.href, css: criticalOf(s, m.matched, selectors, m.fonts) }));
+  const total = out.reduce((n, s) => n + s.css.length, 0);
+  if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
+  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out });
+  st.built++; st.bytes += total;
+}
+
+let pages;
+try {
+  pages = await pageList();
+} catch (e) {
+  await browser.close();
+  die(`page list: ${e.message}`);
+}
+st.pages = pages.length;
+for (const p of pages) {
+  if (!p.startsWith('/') || p.includes('..')) { st.failures++; errors.push(`${p}: invalid path`); continue; }
+  try { await processPage(p); }
+  catch (e) {
+    // Failure: the page gets no NEW critical CSS. A transient server or network failure (429, 5xx) keeps what exists:
+    // the plugin only uses a file whose signature matches the page now, so it is never stale. Other failures remove it.
+    st.failures++; errors.push(`${p}: ${String(e?.message || e).slice(0, 160)}`);
+    if (!e?.transient) remove(`${PAGES_DIR}/${fileOf(p)}`);
+  }
+}
+await browser.close();
+
+// Full run (from the sitemap): removes the critical CSS of pages that left the sitemap. The critical CSS is embedded in
+// the HTML, so no cached page depends on the file.
+if (!arg.page.length) {
+  const valid = new Set(pages.map(fileOf));
+  for (const f of readdirSync(PAGES_DIR)) {
+    if (f.endsWith('.tmp') || (f.endsWith('.json') && !valid.has(f))) { remove(`${PAGES_DIR}/${f}`); if (f.endsWith('.json')) st.removed++; }
+  }
+}
+write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(), complete: !arg.page.length, ...st, errors: errors.slice(0, 20), unverifiable_pages: unverifiable.slice(0, 20) });
+for (const e of errors.slice(0, 20)) log(`failed: ${e}`);
+console.log(`wp-openspeed-critical: ${st.pages} pages: ${st.built} built, ${st.kept} kept, ${st.off} off, ${st.excluded} excluded, ${st.unverifiable} unverifiable, ${st.no_sheets} without sheets, ${st.failures} failed, ${st.removed} removed; ${Math.round(st.bytes / 1024)} KB written`);
+// Any failed page fails the run (exit 3, partial; 1 when none worked). The good pages are already written; the caller
+// records the failure and retries.
+process.exit(!st.failures ? 0 : st.failures === st.pages ? 1 : 3);

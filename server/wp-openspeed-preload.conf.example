@@ -1,5 +1,5 @@
-# /etc/wp-openspeed/preload.conf (shell syntax), read by wp-openspeed-preload and wp-openspeed-minify.
-# See server/bin/wp-openspeed-preload and server/bin/wp-openspeed-minify for every option.
+# /etc/wp-openspeed/preload.conf (shell syntax), read by wp-openspeed-preload, wp-openspeed-minify and
+# wp-openspeed-critical. See those scripts in server/bin for every option.
 SITE_URL=https://example.com
 QUEUE_DIR=/var/www/html/wp-content/uploads/wp-openspeed
 ORIGIN=http://127.0.0.1
@@ -10,6 +10,14 @@ WEB_USER=www-data
 # Minified copies: auto = when wp-openspeed-minify is installed and prepared; 0 = never.
 #MINIFY=auto
 #WP_ROOT=/var/www/html
+# Critical CSS (needs Docker): auto = when wp-openspeed-critical is built and prepared; 0 = never.
+#CRITICAL=auto
+#CRITICAL_UID=64991
+#CRITICAL_RETRY=1800
+#CRITICAL_INTERVAL=1800
+# Another Docker network for the generator (default: the nginx container's, or the host network):
+#CRITICAL_NETWORK=my-site_default
+#CRITICAL_ORIGIN=http://nginx
 
 # Docker: nginx only on the Docker network, so the requests run inside the nginx container (it needs curl), and the
 # request file is read inside the WordPress container. QUEUE_DIR and WP_ROOT are then paths inside that container,

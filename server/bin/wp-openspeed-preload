@@ -3,8 +3,9 @@
 #
 #   wp-openspeed-preload all            refresh everything (timer: every 8 h)
 #   wp-openspeed-preload if-requested   timer: every minute. Serves a request left by WordPress (panel buttons, menus,
-#                                       templates, settings), retries a refresh that did not finish and retries a failed
-#                                       minification (every MINIFY_RETRY seconds)
+#                                       templates, settings, pages whose critical CSS is out of date), retries a refresh
+#                                       that did not finish, a failed minification (every MINIFY_RETRY seconds) and a
+#                                       failed critical CSS generation (every CRITICAL_RETRY seconds)
 #
 # Settings: /etc/wp-openspeed/preload.conf (shell syntax) or environment variables; OPENSPEED_CONF overrides the path.
 #   SITE_URL=https://example.com      required: the public address of the site
@@ -21,6 +22,9 @@
 #   CACHE_HEADER=X-OpenSpeed-Cache    the cache status header added by server/nginx
 #   MINIFY=auto                       auto: generate minified copies when wp-openspeed-minify is installed; 0: never
 #   MINIFY_BIN=/usr/local/bin/wp-openspeed-minify   MINIFY_RETRY=600
+#   CRITICAL=auto                     auto: generate critical CSS when wp-openspeed-critical is built and prepared; 0: never
+#   CRITICAL_BIN=/usr/local/bin/wp-openspeed-critical   CRITICAL_RETRY=1800
+#   CRITICAL_INTERVAL=1800            at most one full refresh every this many seconds because of out-of-date critical CSS
 #   DELAY=0.3  MAX_URLS=5000  TIMEOUT=60            pause between pages, URL cap, seconds per request
 #
 # Who touches what. This job runs as root, so it NEVER opens, writes or chowns anything in the WordPress tree (the web
@@ -46,6 +50,8 @@ DATA_DIR="${DATA_DIR:-/var/lib/wp-openspeed}"
 DOCKER_CONTAINER="${DOCKER_CONTAINER:-}"; WP_CONTAINER="${WP_CONTAINER:-}"; WEB_USER="${WEB_USER:-www-data}"
 CACHE_HEADER="${CACHE_HEADER:-X-OpenSpeed-Cache}"
 MINIFY="${MINIFY:-auto}"; MINIFY_BIN="${MINIFY_BIN:-/usr/local/bin/wp-openspeed-minify}"; MINIFY_RETRY="${MINIFY_RETRY:-600}"
+CRITICAL="${CRITICAL:-auto}"; CRITICAL_BIN="${CRITICAL_BIN:-/usr/local/bin/wp-openspeed-critical}"
+CRITICAL_RETRY="${CRITICAL_RETRY:-1800}"; CRITICAL_INTERVAL="${CRITICAL_INTERVAL:-1800}"
 DELAY="${DELAY:-0.3}"; MAX_URLS="${MAX_URLS:-5000}"; TIMEOUT="${TIMEOUT:-60}"
 case "$MODE" in all|if-requested) ;; *) echo "usage: $0 [all|if-requested]" >&2; exit 2 ;; esac
 
@@ -56,8 +62,11 @@ ATTEMPTS="$ST/attempts"            # "<failures> <next attempt> <last failure>" 
 NEWREQ="$ST/new-request"           # "<when> <attempts started>": a request from WordPress after the last attempt
 RUNNING="$ST/in-progress"          # attempt started and not finished (written under the lock)
 MINPEND="$ST/minify-pending"       # the last minification failed
+CRITPEND="$ST/critical-pending"    # the last critical CSS generation failed (or was partial)
+CRITLAST="$ST/critical-last"       # epoch of the last full refresh asked for by out-of-date critical CSS
 REQ_MIN_WAIT=300                   # a new request gets its attempt 5 min after the last failure
 REQUEST="$QUEUE_DIR/renew-all"
+CRITREQ="$QUEUE_DIR/critical-stale"   # written by WordPress when a page's critical CSS no longer matches the page
 
 LOCK="${LOCK_FILE:-/run/wp-openspeed-preload.lock}"
 exec 9>"$LOCK" 2>/dev/null || exec 9>"/tmp/wp-openspeed-preload.lock"
@@ -102,6 +111,26 @@ minify() {
   fi
 }
 
+# Critical CSS: generated after the minified copies (the sheet addresses are final) and BEFORE the preload, so refreshed
+# pages already carry it. Only pages whose signature changed are rebuilt. A failure never blocks the preload: a page
+# without up-to-date critical CSS is served as always (the plugin checks the signature). Any non-zero exit (3 = partial)
+# is a failure: the pending mark stays until a run without failures; the pages that worked are already written.
+CRIT_STATE="off"
+critical() {   # critical [keep-pending]: on success, critical-pending is removed unless asked to keep it
+  if [[ $CRITICAL == 0 ]]; then CRIT_STATE="off"; return 0; fi
+  if ! { [[ -x $CRITICAL_BIN ]] && "$CRITICAL_BIN" ready 2>/dev/null; }; then CRIT_STATE="not-installed"; return 0; fi
+  local rc=0
+  "$CRITICAL_BIN" generate >/dev/null 2>&1 || rc=$?
+  if (( rc == 0 )); then
+    CRIT_STATE="ok"
+    [[ ${1:-} == keep-pending ]] || rm -f "$CRITPEND"
+  else
+    CRIT_STATE="failed"
+    put "$CRITPEND" "$(date -u +%FT%TZ) exit $rc"
+    say "critical CSS failed (exit $rc); pages without up-to-date critical CSS keep their full CSS; next attempt in ${CRITICAL_RETRY}s"
+  fi
+}
+
 # 1. New request from WordPress, consumed as the web server user (atomic mv; a request made later lands in a new
 #    file). It becomes a pending refresh here. A batch already taken (.taken) is resumed first.
 if req=$(as_web sh -c '
@@ -126,20 +155,57 @@ else
   say "could not read the request folder as $WEB_USER"
 fi
 
+# 1b. Out-of-date critical CSS: WordPress always records it; acting on it is limited here. Within CRITICAL_INTERVAL of
+#     the last refresh for this reason, the request STAYS in its file (nothing is lost) and is served when the time
+#     comes. Read and consumed as the web server user, like the request above.
+if [[ ! -s $PENDING ]]; then
+  last_crit=0; [[ -s $CRITLAST ]] && { read -r last_crit < "$CRITLAST" || true; }
+  if (( $(date +%s) >= ${last_crit:-0} + CRITICAL_INTERVAL )); then
+    if req=$(as_web sh -c '
+        f=$1
+        if [ ! -s "$f.taken" ]; then
+          [ -s "$f" ] || exit 0
+          mv -f "$f" "$f.taken" || exit 1
+        fi
+        printf "request: "
+        if [ -f "$f.taken" ] && [ ! -L "$f.taken" ]; then timeout 2 tail -c 256 "$f.taken" | tail -n 1; fi
+      ' sh "$CRITREQ" 2>/dev/null); then
+      if [[ $req == "request: "* ]]; then
+        reason=$(printf '%s' "${req#request: }" | clean)
+        # The refresh and the time are recorded BEFORE the request file is removed.
+        put "$PENDING" "critical CSS out of date ${reason:-}"
+        put "$CRITLAST" "$(date +%s)"$'\n'
+        as_web rm -f "$CRITREQ.taken"
+      fi
+    else
+      say "could not read the critical CSS request as $WEB_USER"
+    fi
+  fi
+fi
+
 if [[ "$MODE" == "if-requested" ]]; then
   if [[ ! -s "$PENDING" ]]; then
-    # No pending refresh: only retry a failed minification, without preload, at the agreed interval.
-    [[ -s "$MINPEND" ]] || exit 0
-    age=$(( $(date +%s) - $(stat -c %Y "$MINPEND") ))
-    (( age >= MINIFY_RETRY )) || exit 0
-    minify "retry"
-    if [[ $MIN_STATE == ok ]]; then
-      # Cached pages still point to the originals: a full refresh is now pending (served next minute).
-      put "$PENDING" "$(date -u +%FT%TZ) minification recovered"
-      rm -f "$MINPEND"
-      say "minification recovered; full refresh pending"
-    else
-      touch "$MINPEND"   # the interval counts from this attempt
+    # No pending refresh: only retry a failed minification or critical CSS, without preload, each at its interval.
+    if [[ -s "$MINPEND" ]] && (( $(date +%s) - $(stat -c %Y "$MINPEND") >= MINIFY_RETRY )); then
+      minify "retry"
+      if [[ $MIN_STATE == ok ]]; then
+        # Cached pages still point to the originals: a full refresh is now pending (served next minute).
+        put "$PENDING" "$(date -u +%FT%TZ) minification recovered"
+        rm -f "$MINPEND"
+        say "minification recovered; full refresh pending"
+      else
+        touch "$MINPEND"   # the interval counts from this attempt
+      fi
+    fi
+    if [[ -s "$CRITPEND" ]] && (( $(date +%s) - $(stat -c %Y "$CRITPEND") >= CRITICAL_RETRY )); then
+      critical keep-pending
+      if [[ $CRIT_STATE == ok ]]; then
+        # Cached pages are still served without the new critical CSS: a full refresh is pending. Recorded BEFORE the
+        # pending mark is removed: if the write fails (set -e ends here), the mark stays and the next run retries.
+        put "$PENDING" "$(date -u +%FT%TZ) critical CSS recovered"
+        rm -f "$CRITPEND"
+        say "critical CSS recovered; full refresh pending"
+      fi
     fi
     exit 0
   fi
@@ -158,8 +224,8 @@ status() {   # status <state> [refreshed errors detail]
   local detail=${4:-} reason=$REASON
   reason=${reason//\\/\\\\}
   reason=${reason//\"/\\\"}
-  put "$STATUS" "$(printf '{"state":"%s","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d,"omitted":%d,"minify":"%s","detail":"%s"}\n' \
-    "$1" "$START" "$(date -u +%FT%TZ)" "$reason" "${2:-0}" "${3:-0}" "${OMITTED:-0}" "$MIN_STATE" "${detail//\"/}")"
+  put "$STATUS" "$(printf '{"state":"%s","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d,"omitted":%d,"minify":"%s","critical":"%s","detail":"%s"}\n' \
+    "$1" "$START" "$(date -u +%FT%TZ)" "$reason" "${2:-0}" "${3:-0}" "${OMITTED:-0}" "$MIN_STATE" "$CRIT_STATE" "${detail//\"/}")"
 }
 record_failure() {   # record_failure <refreshed> <errors> <detail>: counts the failure and schedules the next attempt
   local ok=$1 errors=$2 detail=$3 wait
@@ -217,6 +283,7 @@ PROTO="$(printf '%s' "$SITE_URL" | sed -E 's#://.*$##')"
 # Minification: copies before the preload, so refreshed pages already point to them; and again after, because page
 # builders may rewrite their CSS while pages are rendered. A minifier failure never blocks the preload.
 minify before
+critical
 
 # The worker runs where nginx is reachable: here, or inside DOCKER_CONTAINER. It reads the secret from stdin (first
 # line), writes the curl header file with umask 077, and prints "ok errors omitted html stale".
@@ -283,5 +350,5 @@ minify after
 [[ $MIN_STATE == failed ]] && touch "$MINPEND"
 status ok "$OK" "$ERR" ""
 rm -f "$RUNNING" "$NEWREQ" "$ATTEMPTS" "$PENDING"   # only after publishing the result
-say "$MODE: refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE"
-echo "refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE"
+say "$MODE: refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE critical=$CRIT_STATE"
+echo "refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE critical=$CRIT_STATE"

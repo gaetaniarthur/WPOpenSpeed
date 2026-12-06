@@ -116,6 +116,7 @@ def expire_wait():
 
 # ---------------------------------------------------------------- setup
 wp("option", "delete", "openspeed_options")
+wp("theme", "activate", "twentytwentyfive")   # a run that stopped midway may have left a test theme active
 wp("config", "delete", "OPENSPEED_DISABLE")
 wp("config", "set", "WP_DEBUG_LOG", "true", "--raw")
 tools("sh", "-c", f"rm -f {QUEUE}/renew-all {QUEUE}/renew-all.taken {STATUS_DIR}/*")
@@ -358,6 +359,129 @@ st, c, b = get("/")
 ok(copy_in(b, "css") is None and Session().req(css3)[0] == 200, "minification off: originals again; old copies still served")
 wp("theme", "activate", previous_theme)
 dc("sh", "-c", f"rm -rf {T}")
+
+# ---------------------------------------------------------------- critical CSS (generator in a throwaway container)
+CRIT = "/var/lib/wp-openspeed/critical"
+CT = "/var/www/html/wp-content/themes/openspeed-critical-test"
+CRIT_BIN = ["bash", "/opt/repo/server/bin/wp-openspeed-critical"]
+dc("sh", "-c", f"mkdir -p {CT}/css && printf '/*\\nTheme Name: OpenSpeed Critical Test\\n*/\\n' > {CT}/style.css"
+   f" && printf '<!doctype html><html><head><?php wp_head(); ?></head><body><header class=\"top\">top</header><div class=\"tall\"></div><footer class=\"far\">far</footer><?php wp_footer(); ?></body></html>' > {CT}/index.php"
+   f" && printf '<?php add_action(\"wp_enqueue_scripts\", function () {{ wp_enqueue_style(\"t\", get_stylesheet_directory_uri() . \"/css/site.css\", [], \"1\"); }});"
+   f" add_action(\"wp_head\", function () {{ if (is_page(\"unverifiable\")) {{ echo \"<style>@import url(/wp-includes/css/dashicons.min.css);</style>\"; }} }});' > {CT}/functions.php")
+def crit_css(color):
+    dc("sh", "-c", f"printf 'body{{margin:0;font:16px sans-serif}}\\n.top{{color:#{color};background:#eeeeee;height:120px}}\\n.top:hover{{color:#000000}}\\n.tall{{height:3000px}}\\n.far{{color:#0000ff;border:3px solid red}}\\n@keyframes unused{{from{{opacity:0}}to{{opacity:1}}}}\\n' > {CT}/css/site.css")
+crit_css("123456")
+wp("theme", "activate", "openspeed-critical-test")
+wp("post", "create", "--post_type=page", "--post_status=publish", "--post_title=Unverifiable", "--post_name=unverifiable", "--post_content=x")
+tools("sh", "-c", f"rm -f {QUEUE}/critical-stale* {STATUS_DIR}/critical-* {CRIT}/pages/*.json {CRIT}/summary.json")
+def styles(body):
+    return re.findall(r"<style id=\"([^\"]+)\" data-openspeed-critical>(.*?)</style>", body, re.S)
+def marker(body):
+    m = re.search(r"<!--openspeed-critical ([A-Za-z0-9+/=]+)-->", body)
+    import base64
+    return json.loads(base64.b64decode(m.group(1))) if m else None
+def summary():
+    try:
+        return json.loads(tools("cat", CRIT + "/summary.json").stdout)
+    except ValueError:
+        return {}
+
+ok(tools(*CRIT_BIN, "ready").returncode == 0, "critical CSS generator built and prepared (tests/up.sh)")
+st, c, b = get("/?openspeed-nocritical=1")
+mk = marker(b)
+ok(mk is not None and mk.get("state") == "off" and not styles(b), f"marker answers while the option is off ({mk and mk.get('state')})")
+st, h, _ = save(critical_css="1")
+ok(msg(h) == "options", "critical CSS turned on in the panel")
+st, c, b = get("/?openspeed-nocritical=1")
+mk = marker(b)
+ok(mk and mk["state"] == "on" and mk["path"] == "/" and re.fullmatch(r"[0-9a-f]{32}", mk["signature"])
+   and [x["href"].split("?")[0].rsplit("/", 2)[-2:] for x in mk["sheets"]] == [["css", "site.css"]], f"marker: state on, signature and the theme sheet ({mk})")
+rc, out = preload("if-requested")
+sm = summary()
+ok(rc == 0 and "critical=ok" in out and sm.get("built", 0) >= 1 and sm.get("failures") == 0, f"preload job generates the critical CSS ({out}; {sm.get('built')} built)")
+ok(any("/unverifiable/" in x and "@import" in x for x in sm.get("unverifiable_pages", [])), "page with <style>@import: no critical CSS, listed as unverifiable")
+st, c, b = get("/")
+css = dict(styles(b)).get("t-css-critical", "")
+ok(c == "HIT" and ".top{" in css and "#123456" in css and ".top:hover" in css, f"cached page carries the critical rules of the first screen ({css[:120]})")
+ok(".tall{" in css and ".far" not in css and "@keyframes" not in css, "rules below the fold and unused keyframes are left out")
+ok(re.search(r"<link[^>]*id=['\"]t-css['\"][^>]*media=\"print\" onload=\"this.onload=null;this.media='all'\" data-openspeed-critical-sheet>", b) is not None
+   and re.search(r"<noscript><link[^>]*id=['\"]t-css['\"][^>]*></noscript>", b) is not None, "full sheet loads without blocking, in the same place, with a <noscript> fallback")
+perm = tools("sh", "-c", f"stat -c '%u %a' {CRIT} && stat -c '%u %a' {CRIT}/pages/*.json | sort -u").stdout.split()
+ok(perm[:2] == ["64991", "755"] and perm[2:] == ["64991", "644"], f"critical files owned by CRITICAL_UID, read-only for others ({perm})")
+ok(as_www(f"touch {CRIT}/pages/x.json").returncode != 0 and as_www(f"cat {CRIT}/summary.json >/dev/null").returncode == 0, "the web server user reads the critical CSS and cannot write it")
+img = tools("cat", "/usr/local/lib/wp-openspeed/critical-image").stdout.strip()
+r = subprocess.run(["docker", "run", "--rm", "--network", "openspeed-lab_default", "-v", os.path.join(LAB, "critical-first-screen.mjs") + ":/opt/wp-openspeed-critical/t.mjs:ro",
+                    "-w", "/opt/wp-openspeed-critical", "--entrypoint", "node", img, "t.mjs", "http://nginx", "localhost:8090", "/"], capture_output=True, text=True)
+shots = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
+ok(len(shots) == 2 and all(x["sheets"] == 1 and x["critical_styles"] == 1 and x["same_pixels"] and x["same_styles"] for x in shots),
+   f"first screen with ONLY the critical CSS equals the full page, phone and desktop ({shots or r.stderr[-300:]})")
+
+# The CSS file changes (same address and version): the page is served without critical CSS and asks for a new one.
+crit_css("abcdef")
+st, c, b = get("/?changed=1")
+ok(not styles(b) and 'data-openspeed-critical-sheet' not in b, "changed CSS content: the page is served without critical CSS (never stale)")
+ok(tools("test", "-s", QUEUE + "/critical-stale").returncode == 0, "and records a critical CSS request")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+css = dict(styles(b)).get("t-css-critical", "")
+ok(rc == 0 and "critical=ok" in out and "#abcdef" in css and status().get("critical") == "ok", f"the preload job turns it into a refresh: new critical CSS in the cached page ({out})")
+ok(tools("test", "-e", QUEUE + "/critical-stale").returncode != 0 and tools("test", "-s", STATUS_DIR + "/critical-last").returncode == 0, "request consumed, time recorded")
+r = tools(*CRIT_BIN, "generate")
+sm = summary()
+ok(r.returncode == 0 and sm.get("built") == 0 and sm.get("kept", 0) >= 3, f"nothing changed: no page is rebuilt ({sm.get('built')} built, {sm.get('kept')} kept)")
+# A second change within CRITICAL_INTERVAL: the request waits (nothing lost), then is served.
+crit_css("fedcba")
+get("/?changed=2")
+rc, out = preload("if-requested")
+ok(rc == 0 and out == "" and tools("test", "-s", QUEUE + "/critical-stale").returncode == 0, "within CRITICAL_INTERVAL the request waits in its file")
+tools("sh", "-c", f"echo 0 > {STATUS_DIR}/critical-last")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+ok("#fedcba" in dict(styles(b)).get("t-css-critical", ""), f"after the interval it is served ({out})")
+# Exclusions and the per-link opt-out.
+st, h, _ = save(critical_css="1", critical_exclusions="#^/$#")
+preload("if-requested")
+st, c, b = get("/?openspeed-nocritical=1")
+ok(marker(b)["state"] == "excluded" and not styles(get("/")[2]), "excluded page: no critical CSS")
+st, h, _ = save(critical_css="1", critical_exclusions="#broken(")
+ok(msg(h) == "regex", "invalid regular expression in the critical CSS exclusions refused")
+save(critical_css="1")
+preload("if-requested")
+# Generator broken: preload still done, pages keep their full CSS, panel says so; fixed: recovers alone.
+tools("sh", "-c", "cp /usr/local/lib/wp-openspeed/critical-image /tmp/ci && echo wp-openspeed-critical:000000000000 > /usr/local/lib/wp-openspeed/critical-image")
+crit_css("1a2b3c")
+wp("eval", "OpenSpeed::request_full_refresh('test: broken generator');")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+ok(rc == 0 and "critical=failed" in out and status().get("critical") == "failed" and tools("test", "-s", STATUS_DIR + "/critical-pending").returncode == 0, f"generator failure: preload done, failure recorded ({out})")
+ok(not styles(b) and "openspeed-critical-test/css/site.css" in b, "changed page without new critical CSS keeps its full CSS")
+st, _, p = adm.req(PANEL)
+ok("Critical CSS" in p and "critical CSS generation failed" in p, "panel shows the critical CSS failure")
+tools("sh", "-c", "cp /tmp/ci /usr/local/lib/wp-openspeed/critical-image")
+rc, out = preload("if-requested", env=["-e", "CRITICAL_RETRY=0"])
+ok(rc == 0 and tools("test", "-e", STATUS_DIR + "/critical-pending").returncode != 0 and tools("test", "-s", STATUS_DIR + "/renewal-pending").returncode == 0,
+   "fixed: the retry rebuilds it and asks for a full refresh")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+ok("#1a2b3c" in dict(styles(b)).get("t-css-critical", ""), f"and the cached page gets the new critical CSS ({out}; {c}; {summary()})")
+st, _, p = adm.req(PANEL)
+ok(re.search(r"Pages with critical CSS: \d+ of \d+", p) is not None and "critical CSS generation failed" not in p, "panel shows the pages with critical CSS")
+uid = wp("user", "get", "admin", "--field=ID")
+wp("user", "meta", "update", uid, "locale", "pt_BR")
+ok("CSS crítico" in adm.req(PANEL)[2], "critical CSS card in Portuguese")
+wp("user", "meta", "delete", uid, "locale")
+# Data mounted from the WordPress container (Docker mode).
+r = tools(*CRIT_BIN, "generate", env=["-e", "CRITICAL_DATA_MOUNT=", "-e", "WP_CONTAINER=openspeed-lab-wordpress-1"])
+ok(r.returncode == 0 and "0 failed" in r.stdout, f"Docker mode: DATA_DIR taken from the WordPress container's mount ({r.stdout.strip()[-120:]})")
+# Off: pages go back to their full CSS and the generator removes the files.
+save(critical_css=None)
+rc, out = preload("if-requested")
+st, c, b = get("/")
+ok(not styles(b) and "data-openspeed-critical-sheet" not in b and summary().get("off", 0) >= 1
+   and tools("sh", "-c", f"ls {CRIT}/pages/*.json 2>/dev/null | wc -l").stdout.strip() == "0", f"critical CSS off: full CSS again, files removed ({out})")
+wp("post", "delete", wp("post", "list", "--post_type=page", "--name=unverifiable", "--field=ID"), "--force")
+wp("theme", "activate", previous_theme)
+dc("sh", "-c", f"rm -rf {CT}")
 
 # ---------------------------------------------------------------- errors, uninstall
 log = dc("sh", "-c", "cat /var/www/html/wp-content/debug.log 2>/dev/null", service="wordpress").stdout

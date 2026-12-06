@@ -15,421 +15,504 @@ msgid "Request recorded: the minified copies will be rebuilt with the next full 
 msgstr ""
 
 #: includes/class-openspeed-admin.php:27
-msgid "The cached copy of that page was refreshed."
+msgid "Request recorded: the critical CSS of the pages that changed will be rebuilt with the next full cache refresh (usually within a few minutes)."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:28
-msgid "Invalid address: use a page of this site (for example /services/)."
+msgid "The cached copy of that page was refreshed."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:29
-msgid "Nothing was refreshed: OPENSPEED_REFRESH_SECRET is not set in wp-config.php (see Server setup)."
+msgid "Invalid address: use a page of this site (for example /services/)."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:30
-msgid "Could not write the request file in wp-content/uploads/wp-openspeed (check folder permissions)."
+msgid "Nothing was refreshed: OPENSPEED_REFRESH_SECRET is not set in wp-config.php (see Server setup)."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:31
-msgid "Elementor CSS marked for regeneration: each page rewrites its CSS on the next full refresh. Current files keep serving until replaced."
+msgid "Could not write the request file in wp-content/uploads/wp-openspeed (check folder permissions)."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:32
-msgid "Elementor is not active."
+msgid "Elementor CSS marked for regeneration: each page rewrites its CSS on the next full refresh. Current files keep serving until replaced."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:33
-msgid "Object cache flushed."
+msgid "Elementor is not active."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:34
-msgid "Settings saved. A full cache refresh was requested to apply them."
+msgid "Object cache flushed."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:35
-msgid "Default settings restored. A full cache refresh was requested."
+msgid "Settings saved. A full cache refresh was requested to apply them."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:36
-msgid "Settings NOT saved: an exclusion line that starts with # must be a valid regular expression ending with #."
+msgid "Default settings restored. A full cache refresh was requested."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:37
+msgid "Settings NOT saved: an exclusion line that starts with # must be a valid regular expression ending with #."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:38
 msgid "Same action repeated in less than 30 seconds: ignored to protect the server."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:50 includes/class-openspeed-admin.php:291
+#: includes/class-openspeed-admin.php:51 includes/class-openspeed-admin.php:301
 msgid "You are not allowed to do this."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:207
+#: includes/class-openspeed-admin.php:217
 msgid "Cache"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:209 includes/class-openspeed-admin.php:355
+#: includes/class-openspeed-admin.php:219 includes/class-openspeed-admin.php:365
 msgid "Purge and preload the whole cache"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:213
+#: includes/class-openspeed-admin.php:223
 msgid "Refresh this page in the cache"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:215
+#: includes/class-openspeed-admin.php:225
 msgid "View this page as a visitor (optimized)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:219 includes/class-openspeed-admin.php:357
+#: includes/class-openspeed-admin.php:229 includes/class-openspeed-admin.php:367
 msgid "Regenerate Elementor CSS"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:221
+#: includes/class-openspeed-admin.php:231
 msgid "WP OpenSpeed panel"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:226
+#: includes/class-openspeed-admin.php:236
 msgid "Refresh cache"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:232
+#: includes/class-openspeed-admin.php:242
 msgid "Settings"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:239 includes/class-openspeed-admin.php:239 includes/class-openspeed-admin.php:303 wp-openspeed.php:3
+#: includes/class-openspeed-admin.php:249 includes/class-openspeed-admin.php:249 includes/class-openspeed-admin.php:313 wp-openspeed.php:3
 msgid "WP OpenSpeed"
 msgstr ""
 
 #. translators:%s: human-readable time difference, e.g. "5 mins"
-#: includes/class-openspeed-admin.php:282
+#: includes/class-openspeed-admin.php:292
 msgid "%s ago"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:308
+#: includes/class-openspeed-admin.php:318
 msgid "OPENSPEED_DISABLE is set in wp-config.php: no HTML optimization is applied."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:324
+#: includes/class-openspeed-admin.php:334
 msgid "Page cache"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:325
+#: includes/class-openspeed-admin.php:335
 msgid "Status now (home page):"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:327
+#: includes/class-openspeed-admin.php:337
 msgid "no cache header"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:329
+#: includes/class-openspeed-admin.php:339
 msgid "Last full refresh:"
 msgstr ""
 
 #. translators:%s: date and time
-#: includes/class-openspeed-admin.php:331
+#: includes/class-openspeed-admin.php:341
 msgid "running since %s"
 msgstr ""
 
 #. translators:1: number of pages, 2: number of errors
-#: includes/class-openspeed-admin.php:334
+#: includes/class-openspeed-admin.php:344
 msgid "%1$d pages, %2$d errors"
 msgstr ""
 
 #. translators:%d: number of addresses
-#: includes/class-openspeed-admin.php:338
+#: includes/class-openspeed-admin.php:348
 msgid "%d skipped (HTTP 302/403)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:341
+#: includes/class-openspeed-admin.php:351
 msgid "The last refresh did not finish"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:342
+#: includes/class-openspeed-admin.php:352
 msgid "The server retries on its own."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:345
+#: includes/class-openspeed-admin.php:355
 msgid "never (the preload job has not run yet)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:347
+#: includes/class-openspeed-admin.php:357
 msgid "Pending request:"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:349
+#: includes/class-openspeed-admin.php:359
 msgid "no"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:352
+#: includes/class-openspeed-admin.php:362
 msgid "yes, for more than 10 minutes (is the preload job running?)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:352
+#: includes/class-openspeed-admin.php:362
 msgid "yes (waiting for the preload job)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:359
+#: includes/class-openspeed-admin.php:369
 msgid "Flush object cache"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:364
+#: includes/class-openspeed-admin.php:374
 msgid "Page address"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:365
+#: includes/class-openspeed-admin.php:375
 msgid "/services/ or a full address"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:366
+#: includes/class-openspeed-admin.php:376
 msgid "Refresh this page"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:368
+#: includes/class-openspeed-admin.php:378
 msgid "Saving a post or page refreshes that page, the home page and the sitemaps right away. Menus, templates, theme and settings changes request a full refresh."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:372
+#: includes/class-openspeed-admin.php:382
 msgid "Server setup"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:374
+#: includes/class-openspeed-admin.php:384
 msgid "nginx page cache answers:"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:374
+#: includes/class-openspeed-admin.php:384
 msgid "yes"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:374
+#: includes/class-openspeed-admin.php:384
 msgid "not detected"
 msgstr ""
 
 #. translators:1: URL, 2: header name
-#: includes/class-openspeed-admin.php:377
+#: includes/class-openspeed-admin.php:387
 msgid "Checked at %1$s, header %2$s."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:378
+#: includes/class-openspeed-admin.php:388
 msgid "Refresh secret (OPENSPEED_REFRESH_SECRET):"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:378
+#: includes/class-openspeed-admin.php:388
 msgid "set"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:378
+#: includes/class-openspeed-admin.php:388
 msgid "missing: pages are not refreshed on save"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:379
+#: includes/class-openspeed-admin.php:389
 msgid "Request folder:"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:379
+#: includes/class-openspeed-admin.php:389
 msgid "writable"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:379
+#: includes/class-openspeed-admin.php:389
 msgid "not writable"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:380
+#: includes/class-openspeed-admin.php:390
 msgid "blocked to the public"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:380
+#: includes/class-openspeed-admin.php:390
 msgid "PUBLIC: add the deny rule from server/nginx"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:380
+#: includes/class-openspeed-admin.php:390
 msgid "could not check"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:381
+#: includes/class-openspeed-admin.php:391
 msgid "Preload job:"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:381
+#: includes/class-openspeed-admin.php:391
 msgid "has run"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:381
+#: includes/class-openspeed-admin.php:391
 msgid "not seen yet"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:383
+#: includes/class-openspeed-admin.php:393
 msgid "The HTML optimizations below work on any server. The cache, refresh and preload parts need the nginx configuration and the preload job from the server/ folder of the project."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:387
+#: includes/class-openspeed-admin.php:397
 msgid "View the site"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:388
+#: includes/class-openspeed-admin.php:398
 msgid "Logged in, you always see the page without cache and without optimization. To check what a visitor gets:"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:390
+#: includes/class-openspeed-admin.php:400
 msgid "Home page, optimized (preview)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:391
+#: includes/class-openspeed-admin.php:401
 msgid "Home page, not optimized"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:393
+#: includes/class-openspeed-admin.php:403
 msgid "On any page of the site, use the Cache menu in the admin bar. In the posts and pages lists, each item has a \"Refresh cache\" link."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:394
+#: includes/class-openspeed-admin.php:404
 msgid "Never cached: logged-in users, form posts, addresses with ?, /wp-admin, login, REST API and feeds."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:399
+#: includes/class-openspeed-admin.php:409
 msgid "Minified CSS and JS"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:401
+#: includes/class-openspeed-admin.php:411
 msgid "The last generation of the copies failed."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:401
+#: includes/class-openspeed-admin.php:411
 msgid "The site keeps serving the originals; the server retries every 10 minutes."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:404
+#: includes/class-openspeed-admin.php:414
 msgid "no copies yet"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:405
+#: includes/class-openspeed-admin.php:415
 msgid "The copies are made on the server, outside WordPress, by wp-openspeed-minify (server/ folder of the project), together with the cache refresh. Without it, the originals are served."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:407
+#: includes/class-openspeed-admin.php:417 includes/class-openspeed-admin.php:460
 msgid "Last generation:"
 msgstr ""
 
 #. translators:1: CSS files, 2: JS files, 3: size before, 4: size after
-#: includes/class-openspeed-admin.php:410
+#: includes/class-openspeed-admin.php:420
 msgid "%1$d CSS and %2$d JS files: %3$s KB to %4$s KB"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:412
+#: includes/class-openspeed-admin.php:422
 msgid "Up to date:"
 msgstr ""
 
 #. translators:1: copies up to date, 2: total copies
-#: includes/class-openspeed-admin.php:414
+#: includes/class-openspeed-admin.php:424
 msgid "%1$d of %2$d"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:416
+#: includes/class-openspeed-admin.php:426
 msgid "(the others are served as the original until the next generation)"
 msgstr ""
 
 #. translators:1: files without gain, 2: files rejected by esbuild, 3: JS files that compute their own address
-#: includes/class-openspeed-admin.php:420
+#: includes/class-openspeed-admin.php:430
 msgid "Kept as the original: .min files, %1$d without gain, %2$d rejected by esbuild, %3$d scripts that compute their own address."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:424
+#: includes/class-openspeed-admin.php:434
 msgid "Rebuild the copies now"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:426
+#: includes/class-openspeed-admin.php:436
 msgid "A changed file is served as the original until it gets a new copy: nothing stale is ever served."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:431
-msgid "Optimizations"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:435
-msgid "Delay JavaScript"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:435
-msgid "until the first visitor interaction. Largest gain on mobile."
-msgstr ""
-
-#: includes/class-openspeed-admin.php:436
-msgid "Lazy load"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:436
-msgid "images, iframes and backgrounds (the first 2 images and the exclusions load normally)."
-msgstr ""
-
-#: includes/class-openspeed-admin.php:437
-msgid "Preload the main image"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:437
-msgid "(banner) with high priority."
-msgstr ""
-
-#: includes/class-openspeed-admin.php:438
-msgid "Remove the emoji script"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:439
-msgid "Limit Heartbeat"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:439
-msgid "(off for visitors, every 60 s in the dashboard)."
-msgstr ""
-
-#: includes/class-openspeed-admin.php:440
-msgid "Minify CSS"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:441
-msgid "Minify JavaScript"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:442
-msgid "(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:444
-msgid "Never delay these scripts"
-msgstr ""
-
-#: includes/class-openspeed-admin.php:444
-msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
+#: includes/class-openspeed-admin.php:445 includes/class-openspeed-admin.php:495
+msgid "Critical CSS"
 msgstr ""
 
 #: includes/class-openspeed-admin.php:446
-msgid "Never lazy load"
+msgid "Status:"
 msgstr ""
 
 #: includes/class-openspeed-admin.php:446
-msgid "(one per line: class, file name or part of the tag)"
+msgid "on"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:448
-msgid "Never minify these files"
+#: includes/class-openspeed-admin.php:446
+msgid "off in the settings"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:448
-msgid "(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)"
-msgstr ""
-
+#. translators:1: pages that failed, 2: total pages
 #: includes/class-openspeed-admin.php:451
-msgid "A single script can also opt out with the attribute data-openspeed-nodelay, and a link or script tag can skip minification with data-openspeed-nominify. Saving requests a full cache refresh."
+msgid "The last critical CSS generation failed on %1$d of %2$d pages."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:452
+msgid "The last critical CSS generation failed."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:453
+msgid "A page without up-to-date critical CSS is served as always (full CSS, blocking): nothing breaks. The server retries every 30 minutes and refreshes the cache when it works."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:457
+msgid "no critical CSS yet"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:458
+msgid "It is made on the server, outside WordPress, by wp-openspeed-critical (server/ folder of the project; needs Docker), together with the cache refresh. Without it, pages load their full CSS first, as always."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:460
+msgid "(some pages only)"
+msgstr ""
+
+#. translators:1: pages with critical CSS, 2: total pages
+#: includes/class-openspeed-admin.php:463
+msgid "Pages with critical CSS: %1$d of %2$d"
+msgstr ""
+
+#. translators:1: rebuilt, 2: unchanged, 3: excluded, 4: unverifiable, 5: failed
+#: includes/class-openspeed-admin.php:466
+msgid "(this run: %1$d rebuilt, %2$d unchanged, %3$d excluded, %4$d without critical CSS because they use CSS or scripts that cannot be checked, %5$d failed)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:469
+msgid "Without critical CSS (CSS or scripts served by PHP, third party or with @import):"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:472
+msgid "Failures:"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:476
+msgid "Rebuild the critical CSS now"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:478
+msgid "The part of the CSS the first screen uses goes inside the page, and the full CSS loads without blocking. A page whose CSS, scripts or content changed is served as always until it gets new critical CSS: nothing stale is ever served."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:483
+msgid "Optimizations"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:487
+msgid "Delay JavaScript"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:487
+msgid "until the first visitor interaction. Largest gain on mobile."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:488
+msgid "Lazy load"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:488
+msgid "images, iframes and backgrounds (the first 2 images and the exclusions load normally)."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:489
+msgid "Preload the main image"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:489
+msgid "(banner) with high priority."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:490
+msgid "Remove the emoji script"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:491
+msgid "Limit Heartbeat"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:491
+msgid "(off for visitors, every 60 s in the dashboard)."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:492
+msgid "Minify CSS"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:493
+msgid "Minify JavaScript"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:494
+msgid "(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:495
+msgid "(the first screen shows without waiting for the full CSS; uses the critical CSS made on the server by wp-openspeed-critical; independent of minification)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:497
+msgid "Never delay these scripts"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:497
+msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:499
+msgid "Never lazy load"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:499
+msgid "(one per line: class, file name or part of the tag)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:501
+msgid "Never minify these files"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:501
+msgid "(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:503
+msgid "No critical CSS on these pages"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:503
+msgid "(one per line: part of the path, such as /contact/; a line that starts and ends with # is a regular expression)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:506
+msgid "A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh."
+msgstr ""
+
+#: includes/class-openspeed-admin.php:507
 msgid "Save settings"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:453
+#: includes/class-openspeed-admin.php:508
 msgid "Restore the default settings?"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:453
+#: includes/class-openspeed-admin.php:508
 msgid "Restore defaults"
 msgstr ""
 
 #: wp-openspeed.php:4
-msgid "Front-end performance with no public endpoints: delays JavaScript until the first visitor interaction, native lazy loading, LCP image priority, CSS and JS minified on the server, and a control panel for an nginx fastcgi page cache (purge, refresh on save, full preload)."
+msgid "Front-end performance with no public endpoints: delays JavaScript until the first visitor interaction, native lazy loading, LCP image priority, CSS and JS minified on the server, critical CSS measured on the server, and a control panel for an nginx fastcgi page cache (purge, refresh on save, full preload)."
 msgstr ""

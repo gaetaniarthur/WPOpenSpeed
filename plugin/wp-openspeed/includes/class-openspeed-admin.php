@@ -15,7 +15,7 @@ final class OpenSpeed_Admin {
         add_filter('page_row_actions', [__CLASS__, 'row_action'], 10, 2);
         add_filter('post_row_actions', [__CLASS__, 'row_action'], 10, 2);
         add_filter('plugin_action_links_' . plugin_basename(OPENSPEED_FILE), [__CLASS__, 'plugin_link']);
-        foreach (['all', 'url', 'css', 'object', 'options', 'defaults', 'minify'] as $a) {
+        foreach (['all', 'url', 'css', 'object', 'options', 'defaults', 'minify', 'critical'] as $a) {
             add_action('admin_post_openspeed_' . $a, [__CLASS__, 'action_' . $a]);
         }
     }
@@ -24,6 +24,7 @@ final class OpenSpeed_Admin {
         return [
             'all'      => ['success', __('Request recorded: the whole page cache will be purged and preloaded by the preload job (usually within a minute).', 'wp-openspeed')],
             'minify'   => ['success', __('Request recorded: the minified copies will be rebuilt with the next full cache refresh (usually within a minute).', 'wp-openspeed')],
+            'critical' => ['success', __('Request recorded: the critical CSS of the pages that changed will be rebuilt with the next full cache refresh (usually within a few minutes).', 'wp-openspeed')],
             'url'      => ['success', __('The cached copy of that page was refreshed.', 'wp-openspeed')],
             'url-bad'  => ['error', __('Invalid address: use a page of this site (for example /services/).', 'wp-openspeed')],
             'nosecret' => ['error', __('Nothing was refreshed: OPENSPEED_REFRESH_SECRET is not set in wp-config.php (see Server setup).', 'wp-openspeed')],
@@ -105,6 +106,14 @@ final class OpenSpeed_Admin {
         self::back(OpenSpeed::request_full_refresh('panel: rebuild minified copies') ? 'minify' : 'noqueue');
     }
 
+    public static function action_critical() {
+        self::check('critical');
+        if (self::throttled('critical')) {
+            self::back('wait');
+        }
+        self::back(OpenSpeed::request_full_refresh('panel: rebuild critical CSS') ? 'critical' : 'noqueue');
+    }
+
     public static function action_url() {
         self::check('url');
         $url = '';
@@ -173,14 +182,15 @@ final class OpenSpeed_Admin {
         self::check('options');
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- checked in check()
         $new = [];
-        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js'] as $k) {
+        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js', 'critical_css'] as $k) {
             $new[$k] = empty($_POST[$k]) ? 0 : 1;
         }
         // phpcs:enable
         $new['delay_exclusions'] = self::lines('delay_exclusions');
         $new['lazy_exclusions'] = self::lines('lazy_exclusions');
         $new['minify_exclusions'] = self::lines('minify_exclusions');
-        foreach (array_merge($new['delay_exclusions'], $new['lazy_exclusions'], $new['minify_exclusions']) as $l) {
+        $new['critical_exclusions'] = self::lines('critical_exclusions');
+        foreach (array_merge($new['delay_exclusions'], $new['lazy_exclusions'], $new['minify_exclusions'], $new['critical_exclusions']) as $l) {
             // A line starting with # is a regular expression: it must compile and end with the # delimiter.
             if ($l[0] === '#' && (strlen($l) < 3 || substr($l, -1) !== '#' || @preg_match($l, '') === false)) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
                 self::back('regex');
@@ -425,6 +435,48 @@ final class OpenSpeed_Admin {
                     </div>
                     <p class="ls-small"><?php esc_html_e('A changed file is served as the original until it gets a new copy: nothing stale is ever served.', 'wp-openspeed'); ?></p>
                 </div>
+
+                <?php
+                $crit = OpenSpeed::critical_summary();
+                $crit_failed = ($status['critical'] ?? '') === 'failed' || (@is_file(self::status_file('critical-pending')) && @filesize(self::status_file('critical-pending')) > 0); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $crit_list = static fn($v) => implode(' · ', array_slice(array_map('strval', (array) $v), 0, 5));
+                ?>
+                <div class="ls-card">
+                    <h2><?php esc_html_e('Critical CSS', 'wp-openspeed'); ?></h2>
+                    <p><?php esc_html_e('Status:', 'wp-openspeed'); ?> <?php echo !empty($o['critical_css']) ? self::badge(true, __('on', 'wp-openspeed')) : self::badge(null, __('off in the settings', 'wp-openspeed')); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in badge() ?></p>
+                    <?php if ($crit_failed) : $nf = (int) ($crit['failures'] ?? 0); $np = (int) ($crit['pages'] ?? 0); ?>
+                        <div class="notice notice-error inline"><p><strong><?php
+                            echo esc_html($nf > 0 && $nf < $np
+                                /* translators: 1: pages that failed, 2: total pages */
+                                ? sprintf(__('The last critical CSS generation failed on %1$d of %2$d pages.', 'wp-openspeed'), $nf, $np)
+                                : __('The last critical CSS generation failed.', 'wp-openspeed')); ?></strong>
+                            <?php esc_html_e('A page without up-to-date critical CSS is served as always (full CSS, blocking): nothing breaks. The server retries every 30 minutes and refreshes the cache when it works.', 'wp-openspeed'); ?></p>
+                            <?php if (!empty($crit['errors'])) : ?><p class="ls-small"><?php echo esc_html($crit_list($crit['errors'])); ?></p><?php endif; ?></div>
+                    <?php endif; ?>
+                    <?php if (!$crit) : ?>
+                        <p><?php echo self::badge(null, __('no critical CSS yet', 'wp-openspeed')); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
+                        <p class="ls-small"><?php esc_html_e('It is made on the server, outside WordPress, by wp-openspeed-critical (server/ folder of the project; needs Docker), together with the cache refresh. Without it, pages load their full CSS first, as always.', 'wp-openspeed'); ?></p>
+                    <?php else : ?>
+                        <p><?php esc_html_e('Last generation:', 'wp-openspeed'); ?> <?php echo esc_html(self::when((string) ($crit['generated'] ?? ''))); ?><?php echo empty($crit['complete']) ? ' <span class="ls-small">' . esc_html__('(some pages only)', 'wp-openspeed') . '</span>' : ''; ?></p>
+                        <p><?php
+                            /* translators: 1: pages with critical CSS, 2: total pages */
+                            echo esc_html(sprintf(__('Pages with critical CSS: %1$d of %2$d', 'wp-openspeed'), (int) $crit['with_file'], (int) ($crit['pages'] ?? 0))); ?>
+                            <span class="ls-small"><?php
+                            /* translators: 1: rebuilt, 2: unchanged, 3: excluded, 4: unverifiable, 5: failed */
+                            echo esc_html(sprintf(__('(this run: %1$d rebuilt, %2$d unchanged, %3$d excluded, %4$d without critical CSS because they use CSS or scripts that cannot be checked, %5$d failed)', 'wp-openspeed'),
+                                (int) ($crit['built'] ?? 0), (int) ($crit['kept'] ?? 0), (int) ($crit['excluded'] ?? 0), (int) ($crit['unverifiable'] ?? 0), (int) ($crit['failures'] ?? 0))); ?></span></p>
+                        <?php if (!empty($crit['unverifiable_pages'])) : ?>
+                            <p class="ls-small"><?php esc_html_e('Without critical CSS (CSS or scripts served by PHP, third party or with @import):', 'wp-openspeed'); ?> <?php echo esc_html($crit_list($crit['unverifiable_pages'])); ?></p>
+                        <?php endif; ?>
+                        <?php if (!empty($crit['errors']) && !$crit_failed) : ?>
+                            <p class="ls-small"><?php esc_html_e('Failures:', 'wp-openspeed'); ?> <?php echo esc_html($crit_list($crit['errors'])); ?></p>
+                        <?php endif; ?>
+                    <?php endif; ?>
+                    <div class="ls-buttons">
+                        <a class="button" href="<?php echo esc_url(self::link('critical')); ?>"><?php esc_html_e('Rebuild the critical CSS now', 'wp-openspeed'); ?></a>
+                    </div>
+                    <p class="ls-small"><?php esc_html_e('The part of the CSS the first screen uses goes inside the page, and the full CSS loads without blocking. A page whose CSS, scripts or content changed is served as always until it gets new critical CSS: nothing stale is ever served.', 'wp-openspeed'); ?></p>
+                </div>
             </div>
 
             <div class="ls-card" style="margin-top:16px">
@@ -440,6 +492,7 @@ final class OpenSpeed_Admin {
                     <p><label><input type="checkbox" name="minify_css" value="1" <?php checked(!empty($o['minify_css'])); ?>> <strong><?php esc_html_e('Minify CSS', 'wp-openspeed'); ?></strong></label>
                         <label style="margin-left:16px"><input type="checkbox" name="minify_js" value="1" <?php checked(!empty($o['minify_js'])); ?>> <strong><?php esc_html_e('Minify JavaScript', 'wp-openspeed'); ?></strong></label>
                         <span class="ls-small"><?php esc_html_e('(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)', 'wp-openspeed'); ?></span></p>
+                    <p><label><input type="checkbox" name="critical_css" value="1" <?php checked(!empty($o['critical_css'])); ?>> <strong><?php esc_html_e('Critical CSS', 'wp-openspeed'); ?></strong> <?php esc_html_e('(the first screen shows without waiting for the full CSS; uses the critical CSS made on the server by wp-openspeed-critical; independent of minification)', 'wp-openspeed'); ?></label></p>
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
                         <div><p><label for="ls-delay"><strong><?php esc_html_e('Never delay these scripts', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)', 'wp-openspeed'); ?></span></p>
                             <textarea id="ls-delay" name="delay_exclusions" rows="9"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('delay_exclusions'))); ?></textarea></div>
@@ -447,8 +500,10 @@ final class OpenSpeed_Admin {
                             <textarea id="ls-lazy" name="lazy_exclusions" rows="9"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('lazy_exclusions'))); ?></textarea></div>
                         <div><p><label for="ls-minify"><strong><?php esc_html_e('Never minify these files', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)', 'wp-openspeed'); ?></span></p>
                             <textarea id="ls-minify" name="minify_exclusions" rows="5"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('minify_exclusions'))); ?></textarea></div>
+                        <div><p><label for="ls-critical"><strong><?php esc_html_e('No critical CSS on these pages', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: part of the path, such as /contact/; a line that starts and ends with # is a regular expression)', 'wp-openspeed'); ?></span></p>
+                            <textarea id="ls-critical" name="critical_exclusions" rows="5"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('critical_exclusions'))); ?></textarea></div>
                     </div>
-                    <p class="ls-small"><?php esc_html_e('A single script can also opt out with the attribute data-openspeed-nodelay, and a link or script tag can skip minification with data-openspeed-nominify. Saving requests a full cache refresh.', 'wp-openspeed'); ?></p>
+                    <p class="ls-small"><?php esc_html_e('A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh.', 'wp-openspeed'); ?></p>
                     <p><button class="button button-primary"><?php esc_html_e('Save settings', 'wp-openspeed'); ?></button>
                         <a class="button" href="<?php echo esc_url(self::link('defaults')); ?>" onclick="return confirm(<?php echo esc_attr(wp_json_encode(__('Restore the default settings?', 'wp-openspeed'))); ?>)"><?php esc_html_e('Restore defaults', 'wp-openspeed'); ?></a></p>
                 </form>

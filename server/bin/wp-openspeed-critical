@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# WP OpenSpeed critical CSS: the generator runs in a THROWAWAY container with Chromium (needs Docker on the server).
+#
+#   wp-openspeed-critical build [<server/critical folder>]   (root) image wp-openspeed-critical:<hash of the folder>
+#   wp-openspeed-critical prepare                             (root) DATA_DIR/critical, owned by CRITICAL_UID
+#   wp-openspeed-critical generate [--force] [--page=/x/ ...] writes the critical CSS (the preload job calls it)
+#   wp-openspeed-critical ready                               exit 0 when built and prepared
+#
+# The generator container: its own uid (CRITICAL_UID, never the web server's nor the minifier's), no capabilities,
+# no-new-privileges, read-only root filesystem, memory, CPU and processes limited. It asks nginx for the pages (with
+# the site's Host header) and serves Chromium only from those answers: Chromium itself has a dead proxy and every other
+# address is aborted. Only DATA_DIR is mounted, and the generator's uid can write only in DATA_DIR/critical.
+#
+# Settings: /etc/wp-openspeed/preload.conf (shared with wp-openspeed-preload) or environment variables:
+#   SITE_URL          required: the public address (root of the domain)
+#   DATA_DIR          /var/lib/wp-openspeed (WordPress reads DATA_DIR/critical)
+#   WP_CONTAINER      Docker: DATA_DIR is mounted from the WordPress container's mount (volume or bind)
+#   DOCKER_CONTAINER  nginx container: the generator joins its network namespace and asks http://127.0.0.1
+#   ORIGIN            where nginx listens (default http://127.0.0.1); with neither of the next two, the generator uses
+#                     the host network to reach it
+#   CRITICAL_NETWORK  Docker network for the generator (overrides the two above), e.g. a compose network
+#   CRITICAL_ORIGIN   nginx address on CRITICAL_NETWORK (default: ORIGIN)
+#   CRITICAL_UID      64991     CRITICAL_TIMEOUT  2400 (seconds)     LIB_DIR  /usr/local/lib/wp-openspeed
+#   CHROMIUM_VERSION  build only: Debian chromium-headless-shell version, when the pinned one is gone from Debian
+set -euo pipefail
+CONF="${OPENSPEED_CONF:-/etc/wp-openspeed/preload.conf}"
+# shellcheck source=/dev/null
+[[ -r "$CONF" ]] && . "$CONF"
+DATA_DIR="${DATA_DIR:-/var/lib/wp-openspeed}"
+WP_CONTAINER="${WP_CONTAINER:-}"; DOCKER_CONTAINER="${DOCKER_CONTAINER:-}"
+ORIGIN="${ORIGIN:-http://127.0.0.1}"
+CRITICAL_NETWORK="${CRITICAL_NETWORK:-}"; CRITICAL_ORIGIN="${CRITICAL_ORIGIN:-$ORIGIN}"
+CRITICAL_UID="${CRITICAL_UID:-64991}"; CRITICAL_TIMEOUT="${CRITICAL_TIMEOUT:-2400}"
+MIN_UID="${MIN_UID:-64990}"
+LIB_DIR="${LIB_DIR:-/usr/local/lib/wp-openspeed}"
+IMAGE_FILE="$LIB_DIR/critical-image"
+
+log() { if command -v logger >/dev/null; then logger -t wp-openspeed-critical "$*"; fi; echo "wp-openspeed-critical: $*" >&2; }
+die() { log "$*"; exit 1; }
+mount_of() {   # source of the mount of <destination> in the WordPress container: "volume <name>" or "bind <path>"
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "'"$1"'"}}{{.Type}} {{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' "$WP_CONTAINER"
+}
+
+case "${1:-}" in
+  build)
+    dir=${2:-$(cd "$(dirname "$0")/../critical" 2>/dev/null && pwd)}
+    [[ $(id -u) == 0 ]] || die "build needs root"
+    for f in Dockerfile package.json package-lock.json wp-openspeed-critical.mjs; do [[ -f $dir/$f ]] || die "missing $dir/$f"; done
+    grep -qE '^FROM [^ ]+@sha256:[0-9a-f]{64}$' "$dir/Dockerfile" || die "Dockerfile base image is not pinned by digest"
+    # Tag = hash of the content (and of the Chromium version asked for): same folder, same image.
+    tag="wp-openspeed-critical:$({ cat "$dir/Dockerfile" "$dir/package.json" "$dir/package-lock.json" "$dir/wp-openspeed-critical.mjs"; printf '%s' "${CHROMIUM_VERSION:-}"; } | sha256sum | cut -c1-12)"
+    args=(); [[ -n ${CHROMIUM_VERSION:-} ]] && args=(--build-arg "CHROMIUM_VERSION=$CHROMIUM_VERSION")
+    docker build -q "${args[@]}" -t "$tag" "$dir" >/dev/null || die "image build FAILED"
+    install -d -m 755 -o 0 -g 0 "$LIB_DIR"
+    t=$(mktemp "$LIB_DIR/.critical-image.XXXXXX"); printf '%s\n' "$tag" > "$t"; chmod 644 "$t"; mv -f "$t" "$IMAGE_FILE"
+    log "image $tag ready ($(docker image inspect -f '{{.Size}}' "$tag" | awk '{printf "%d MB", $1/1048576}'))"
+    ;;
+  prepare)
+    [[ $(id -u) == 0 ]] || die "prepare needs root"
+    # The generator's uid must not belong to an account of this server, nor be the minifier's or the web server's.
+    if getent passwd "$CRITICAL_UID" >/dev/null; then die "CRITICAL_UID $CRITICAL_UID belongs to an account of this server: choose another"; fi
+    [[ $CRITICAL_UID != 0 && $CRITICAL_UID != 33 && $CRITICAL_UID != "$MIN_UID" ]] || die "CRITICAL_UID $CRITICAL_UID refused"
+    for d in "$DATA_DIR" "$DATA_DIR/critical"; do [[ -L $d ]] && die "$d is a symlink"; done
+    install -d -m 755 -o 0 -g 0 "$DATA_DIR"
+    install -d -m 755 "$DATA_DIR/critical"
+    chown -R -h "$CRITICAL_UID:$CRITICAL_UID" "$DATA_DIR/critical"; chmod 755 "$DATA_DIR/critical"
+    log "$DATA_DIR/critical prepared (uid $CRITICAL_UID, 755)"
+    ;;
+  ready)
+    [[ -s $IMAGE_FILE && -d $DATA_DIR/critical ]] && command -v docker >/dev/null
+    ;;
+  generate)
+    shift
+    : "${SITE_URL:?set SITE_URL in $CONF}"
+    [[ -s $IMAGE_FILE ]] || die "generator image not built (run: wp-openspeed-critical build)"
+    IMG=$(head -n 1 "$IMAGE_FILE")
+    [[ $IMG =~ ^wp-openspeed-critical:[0-9a-f]{12}$ ]] || die "invalid image in $IMAGE_FILE"
+    if [[ -n ${CRITICAL_DATA_MOUNT:-} ]]; then
+      DATA=$CRITICAL_DATA_MOUNT   # tests: DATA_DIR as the Docker daemon sees it
+    elif [[ -n $WP_CONTAINER ]]; then
+      m=$(mount_of "$DATA_DIR")
+      [[ -n $m ]] || die "the container $WP_CONTAINER does not mount $DATA_DIR"
+      DATA="type=${m%% *},source=${m#* },target=/data"
+    else
+      DATA="type=bind,source=$DATA_DIR,target=/data"
+    fi
+    if [[ -n $CRITICAL_NETWORK ]]; then NET=$CRITICAL_NETWORK; FROM=$CRITICAL_ORIGIN
+    elif [[ -n $DOCKER_CONTAINER ]]; then NET="container:$DOCKER_CONTAINER"; FROM=http://127.0.0.1
+    else NET=host; FROM=$ORIGIN; fi
+    name="wp-openspeed-critical-$$"
+    set +e
+    out=$(timeout --kill-after=20 "$CRITICAL_TIMEOUT" docker run --rm --pull never --name "$name" --network "$NET" \
+      --user "$CRITICAL_UID:$CRITICAL_UID" --cap-drop ALL --security-opt no-new-privileges --read-only \
+      --tmpfs /tmp:size=512m --shm-size 256m --memory 1200m --memory-swap 1200m --pids-limit 512 --cpus 1 \
+      --mount "$DATA" "$IMG" --origin="$FROM" --site="$SITE_URL" --out=/data/critical "$@" 2>&1)
+    rc=$?
+    set -e
+    if (( rc == 124 || rc == 137 )); then docker kill "$name" >/dev/null 2>&1 || true; log "timed out (${CRITICAL_TIMEOUT}s)"; fi
+    log "rc=$rc $(printf '%s' "$out" | tail -1)"
+    printf '%s\n' "$out"
+    exit "$rc"
+    ;;
+  *)
+    echo "usage: wp-openspeed-critical build [<folder>] | prepare | ready | generate [--force] [--page=/x/]" >&2
+    exit 2
+    ;;
+esac

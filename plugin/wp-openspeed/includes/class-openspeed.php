@@ -35,9 +35,9 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
-                'minify_css' => 0, 'minify_js' => 0,
+                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
-                'minify_exclusions' => [],
+                'minify_exclusions' => [], 'critical_exclusions' => [],
             ], is_array($saved) ? $saved : []);
         }
         return $o;
@@ -127,6 +127,11 @@ final class OpenSpeed {
             }
             if (is_string($html) && !empty($o['delay_js'])) {
                 $html = self::delay_scripts($html);
+            }
+            // Last: the critical CSS applies to the final sheet addresses (copies included) and must know which
+            // scripts run before the interaction (the ones not delayed enter the signature). Touches only <link>/<style>.
+            if (is_string($html) && (!empty($o['critical_css']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
+                $html = self::critical($html, $o);
             }
         } catch (\Throwable $e) {
             error_log('wp-openspeed: optimization aborted: ' . $e->getMessage()); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -489,6 +494,266 @@ final class OpenSpeed {
             'no_js' => !empty($j['no_js']), 'no_css' => !empty($j['no_css'])];
     }
 
+    // ------------------------------------------------------------------ Critical CSS
+    // The critical CSS of each page is made OUTSIDE PHP-FPM by server/bin/wp-openspeed-critical (a throwaway container
+    // with Chromium, its own uid) in DATA_DIR/critical/pages/<sha256(path)>.json. Here it is only READ and applied, and
+    // only while the page now has the same signature as the page the generator measured (the same sheets with the
+    // same content, the same scripts running before the interaction, the same HTML). Any difference: the page is served
+    // as always, with its CSS blocking, and a new generation is requested.
+    // The generator asks for the page with ?openspeed-nocritical=1: it comes without critical CSS and with a marker
+    // (state, signature and sheets), so the rule of which sheets qualify lives only here.
+    const CRITICAL_VERSION = 1;
+    const CRITICAL_PARAM = 'openspeed-nocritical';
+
+    /** Path of the current request, without the query; null when it is not a plain path. */
+    private static function current_path() {
+        // Not sanitize_text_field(): it strips %XX sequences, and the path must match the sitemap byte for byte. The
+        // value is only compared and hashed, never printed.
+        $c = (string) wp_parse_url(wp_unslash((string) ($_SERVER['REQUEST_URI'] ?? '/')), PHP_URL_PATH); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+        return ($c === '' || $c[0] !== '/' || strpos($c, '..') !== false || strpos($c, "\0") !== false) ? null : $c;
+    }
+
+    /** The HTML with every <noscript> block blanked out (same length, so offsets still apply). */
+    private static function without_noscript($html) {
+        return preg_replace_callback('#<noscript\b.*?</noscript>#is', static fn($m) => str_repeat(' ', strlen($m[0])), $html);
+    }
+
+    /**
+     * Sheets that may get critical CSS: <link rel=stylesheet> in the <head> (outside <noscript>), of this site, with a
+     * quoted href, without onload (those already load without blocking), not media=print, with a simple media query
+     * and without data-openspeed-nocritical. Returns [[offset, length, decoded href, media], ...], or null without <head>.
+     */
+    private static function critical_sheets($html) {
+        if (!preg_match('#<head\b[^>]*>(.*?)</head>#is', $html, $h, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+        [$head, $start] = $h[1];
+        $visible = self::without_noscript($head);
+        if (!is_string($visible) || !preg_match_all('#<link\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>#i', $visible, $mm, PREG_OFFSET_CAPTURE)) {
+            return [];
+        }
+        $out = [];
+        foreach ($mm[0] as [$tag, $pos]) {
+            $at = self::attributes(substr($tag, 5, -1));
+            if (!preg_match('#(^|\s)stylesheet(\s|$)#i', $at['rel'][0] ?? '') || isset($at['onload']) || isset($at['data-openspeed-nocritical'])
+                || !isset($at['href']) || $at['href'][2] === '') {
+                continue;
+            }
+            $media = strtolower(trim($at['media'][0] ?? 'all')) ?: 'all';
+            if ($media === 'print' || !preg_match('#^[\w\s(),:./-]{1,200}$#', $media)) {
+                continue;
+            }
+            $href = html_entity_decode($at['href'][0], ENT_QUOTES | ENT_HTML5);
+            $p = wp_parse_url($href);
+            if (!is_array($p) || empty($p['path']) || self::site_rel($p) === null) {
+                continue;
+            }
+            $out[] = [$start + $pos, strlen($tag), $href, $media];
+        }
+        return $out;
+    }
+
+    /**
+     * Everything on the page that can change the first screen and lives in a file: every stylesheet (<link
+     * rel=stylesheet> and <link rel=preload as=style>, outside <noscript>, head or body, including the ones that load
+     * without blocking or are marked data-openspeed-nocritical) and every script that runs before the interaction (not
+     * delayed: inline by its content, external by the hash of its file). Returns [list, first problem or null].
+     * Checkable = of this site, path ending in .css/.js, file on disk (the minified copy or the original), and a sheet
+     * without @import (the imported file could change without this hash changing). A sheet or script that cannot be
+     * checked (served by PHP, third party, no file) could change what the first screen shows and, with it, which rules
+     * of the OTHER sheets are critical: the whole page gets no critical CSS. A <style> with @import and a
+     * type="module" script (it imports other files) cannot be checked either. What not even the HTML shows (CSS or
+     * files loaded by a script) is checked by the generator in the browser.
+     */
+    private static function page_files($html) {
+        $visible = self::without_noscript($html);
+        $list = [];
+        $bad = null;
+        if (!is_string($visible)) {
+            return [$list, 'page could not be read'];
+        }
+        if (preg_match_all('#<style\b[^>]*>(.*?)</style>#is', $visible, $ss)) {
+            foreach ($ss[1] as $css) {
+                if (stripos($css, '@import') !== false) {
+                    $bad = '<style> with @import';
+                    break;
+                }
+            }
+        }
+        if (preg_match_all('#<script\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>(.*?)</script>#is', $visible, $sc, PREG_SET_ORDER)) {
+            foreach ($sc as $x) {
+                $at = self::attributes($x[1]);
+                $type = strtolower(trim($at['type'][0] ?? ''));
+                if ($type !== '' && !in_array($type, ['text/javascript', 'application/javascript', 'module'], true)) {
+                    continue;   // delayed, JSON, templates
+                }
+                if ($type === 'module') {
+                    $bad = $bad ?? 'script type=module (imports other files)';
+                    continue;
+                }
+                if (isset($at['src'])) {
+                    $src = html_entity_decode((string) $at['src'][0], ENT_QUOTES | ENT_HTML5);
+                    $h = self::file_hash($src, 'js');
+                    $list[] = ['script', $src, $h];
+                    if ($bad === null && strlen($h) !== 64) {
+                        $bad = 'script ' . $src . ' (' . $h . ')';
+                    }
+                } else {
+                    $list[] = ['script', hash('sha256', $x[2])];
+                }
+            }
+        }
+        if (preg_match_all('#<link\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>#i', $visible, $mm)) {
+            foreach ($mm[0] as $tag) {
+                $at = self::attributes(substr($tag, 5, -1));
+                $rel = $at['rel'][0] ?? '';
+                if (!preg_match('#(^|\s)stylesheet(\s|$)#i', $rel)
+                    && !(preg_match('#(^|\s)preload(\s|$)#i', $rel) && strtolower(trim($at['as'][0] ?? '')) === 'style')) {
+                    continue;
+                }
+                $href = html_entity_decode((string) ($at['href'][0] ?? ''), ENT_QUOTES | ENT_HTML5);
+                $h = self::file_hash($href);
+                $list[] = [$href, $h];
+                if ($bad === null && strlen($h) !== 64) {
+                    $bad = $href . ' (' . $h . ')';
+                }
+            }
+        }
+        return [$list, $bad];
+    }
+
+    /**
+     * Signature: the critical CSS applies only to the SAME page the generator measured.
+     *  - every sheet and script that runs before the interaction, by the sha256 of its CONTENT on disk (an edit that
+     *    keeps the URL and the ?ver= still changes the signature);
+     *  - the whole page: every tag with every attribute (style included) and the text, in order. Anything that could
+     *    move what appears on the first screen (a taller block, a longer text) changes the signature. Left out: only
+     *    the body of <script> tags (the delayed ones do not run before the interaction; the others carry nonces that
+     *    change by themselves; their files are covered above) and comments. The generator's parameter is removed.
+     */
+    private static function critical_signature(array $sheets, array $files, $html) {
+        $f = [array_map(static fn($x) => [$x[2], $x[3]], $sheets), $files];
+        $page = preg_replace(['#<script\b([^>]*)>.*?</script>#is', '#<!--.*?-->#s'], ['<script$1></script>', ''], $html);
+        $p = self::CRITICAL_PARAM . '=1';
+        $page = str_replace(['?' . $p, '&#038;' . $p, '&amp;' . $p, '&' . $p], '', (string) $page);
+        return substr(hash('sha256', wp_json_encode($f) . "\n" . $page), 0, 32);
+    }
+
+    /**
+     * sha256 of the content of a sheet (or, with $ext = 'js', a script) of this site (the minified copy in
+     * DATA_DIR/public or the original), or why it cannot be checked: "outside-site", "not-css"/"not-js" (the path does
+     * not end in the extension: served by PHP, whose file is not the content), "missing" (no file on disk) or "import"
+     * (CSS with @import).
+     */
+    private static function file_hash($href, $ext = 'css') {
+        static $memo = [];
+        $k = $ext . '|' . $href;
+        if (isset($memo[$k])) {
+            return $memo[$k];
+        }
+        $p = wp_parse_url($href);
+        $rel = is_array($p) && !empty($p['path']) ? self::site_rel($p) : null;
+        if ($rel === null) {
+            return $memo[$k] = 'outside-site';
+        }
+        if (!preg_match('#\.' . $ext . '$#i', $rel)) {
+            return $memo[$k] = 'not-' . $ext;
+        }
+        $min = ltrim(self::MIN_URL, '/');
+        $file = strpos($rel, $min) === 0 ? self::data_dir() . '/public/' . substr($rel, strlen($min)) : ABSPATH . $rel;
+        $c = @is_file($file) && @filesize($file) < 8388608 ? @file_get_contents($file) : false; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged -- local file
+        if (!is_string($c)) {
+            return $memo[$k] = 'missing';
+        }
+        if ($ext === 'css' && stripos($c, '@import') !== false) {
+            return $memo[$k] = 'import';
+        }
+        return $memo[$k] = hash('sha256', $c);
+    }
+
+    private static function critical_file($path) {
+        return self::data_dir() . '/critical/pages/' . substr(hash('sha256', $path), 0, 32) . '.json';
+    }
+
+    private static function critical($html, array $o) {
+        // Root of the domain only, like the minified copies: the generator maps pages from the domain root.
+        $path = self::site_base() === '' ? self::current_path() : null;
+        $sheets = $path === null ? null : self::critical_sheets($html);
+        if ($sheets === null) {
+            return $html;
+        }
+        [$files, $bad] = self::page_files($html);
+        $state = empty($o['critical_css']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
+            : ($bad !== null ? 'unverifiable' : 'on'));
+        $sig = self::critical_signature($sheets, $files, $html);
+        if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
+            // For the generator (and for a manual check): the page without critical CSS and the marker. It reveals
+            // nothing the page does not show (sheet and script addresses and a signature).
+            $mk = ['version' => self::CRITICAL_VERSION, 'state' => $state, 'path' => $path, 'signature' => $sig,
+                'sheets' => array_map(static fn($x) => ['href' => $x[2], 'media' => $x[3]], $sheets)];
+            if ($bad !== null) {
+                $mk['reason'] = 'file that cannot be checked: ' . substr($bad, 0, 200);
+            }
+            // The checked sheets and scripts: the generator refuses the page if the browser uses or loads any other.
+            $mk['all'] = array_values(array_map(static fn($x) => $x[0], array_filter($files, static fn($x) => $x[0] !== 'script')));
+            $mk['scripts'] = array_values(array_map(static fn($x) => $x[1], array_filter($files, static fn($x) => $x[0] === 'script' && count($x) === 3)));
+            $m = '<!--openspeed-critical ' . base64_encode((string) wp_json_encode($mk, JSON_UNESCAPED_SLASHES)) . '-->';
+            return preg_replace('#</head>#i', $m . '</head>', $html, 1) ?? $html;
+        }
+        if ($state !== 'on' || !$sheets) {
+            return $html;
+        }
+        $file = self::critical_file($path);
+        $j = @is_readable($file) && @filesize($file) < 1048576 ? json_decode((string) @file_get_contents($file), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged -- local file
+        if (!is_array($j) || ($j['version'] ?? 0) !== self::CRITICAL_VERSION || ($j['path'] ?? null) !== $path
+            || !is_array($j['sheets'] ?? null)) {
+            return $html;
+        }
+        if (!hash_equals($sig, (string) ($j['signature'] ?? '')) || count($j['sheets']) !== count($sheets)) {
+            // The page changed since the generation: served without critical CSS, and a request is ALWAYS recorded
+            // (no edit is lost). The preload job turns the requests into a full refresh, which rebuilds only the pages
+            // that changed, at most once every CRITICAL_INTERVAL (a page that changes on every load never becomes a loop).
+            self::request_critical_refresh($path);
+            return $html;
+        }
+        foreach ($sheets as $i => $f) {
+            if (($j['sheets'][$i]['href'] ?? null) !== $f[2] || !is_string($j['sheets'][$i]['css'] ?? null)) {
+                return $html;
+            }
+        }
+        // From the end to the start: earlier offsets stay valid.
+        for ($i = count($sheets) - 1; $i >= 0; $i--) {
+            [$pos, $len, , $media] = $sheets[$i];
+            $tag = substr($html, $pos, $len);
+            $css = str_ireplace('</style', '<\/style', $j['sheets'][$i]['css']);
+            $id = preg_match('#\sid\s*=\s*["\']([\w-]{1,80})["\']#i', $tag, $mid) ? $mid[1] . '-critical' : 'openspeed-critical-' . $i;
+            // The full sheet stays in the SAME place (the cascade does not change), loading without blocking; <noscript>
+            // for visitors without JavaScript.
+            $async = preg_replace('#\smedia\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)#i', '', $tag);
+            $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', (string) $async, 1);
+            $new = ($css !== '' ? '<style id="' . esc_attr($id) . '" data-openspeed-critical>' . $css . '</style>' : '') . $async . '<noscript>' . $tag . '</noscript>';
+            $html = substr($html, 0, $pos) . $new . substr($html, $pos + $len);
+        }
+        return $html;
+    }
+
+    /** Summary for the panel: the generator's summary.json and how many pages have a file. */
+    public static function critical_summary() {
+        $f = self::data_dir() . '/critical/summary.json';
+        $j = @is_readable($f) && @filesize($f) < 65536 ? json_decode((string) @file_get_contents($f), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged -- local file
+        if (!is_array($j)) {
+            return null;
+        }
+        $n = 0;
+        foreach ((array) @scandir(self::data_dir() . '/critical/pages') as $x) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            if (is_string($x) && substr($x, -5) === '.json') {
+                $n++;
+            }
+        }
+        $j['with_file'] = $n;
+        return $j;
+    }
+
     // ------------------------------------------------------------------ Page cache (nginx)
 
     public static function refresh_secret() {
@@ -582,6 +847,22 @@ final class OpenSpeed {
             return false;
         }
         return false !== @file_put_contents($dir . '/renew-all', gmdate('c') . ' ' . substr(sanitize_text_field((string) $reason), 0, 80) . "\n", FILE_APPEND | LOCK_EX); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
+    }
+
+    /**
+     * A page whose critical CSS is out of date: appended to QUEUE_DIR/critical-stale, read by the preload job (which
+     * limits how often it acts on it). Capped at 64 KB: one pending request is enough.
+     */
+    public static function request_critical_refresh($path) {
+        $dir = self::queue_dir();
+        if ($dir === '') {
+            return false;
+        }
+        $f = $dir . '/critical-stale';
+        if (@is_file($f) && @filesize($f) > 65536) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            return true;
+        }
+        return false !== @file_put_contents($f, gmdate('c') . ' ' . substr(sanitize_text_field((string) $path), 0, 120) . "\n", FILE_APPEND | LOCK_EX); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
     }
 
     /** wp-content/uploads/wp-openspeed, created with an index.php and a deny-all .htaccess (Apache). Empty on failure. */
