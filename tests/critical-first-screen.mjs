@@ -42,6 +42,9 @@ async function shot(vp, onlyCritical) {
   });
   await pg.goto(`http://${host}${path}`, { waitUntil: 'networkidle0' });
   await pg.evaluate(() => document.fonts.ready);
+  // The pointer of headless Chromium may rest at (0,0), over the first element, and turn its :hover on in one shot
+  // and not in the other. Park it on the bottom-right corner in both.
+  await pg.mouse.move(vp.width - 1, vp.height - 1);
   const styles = await pg.evaluate(() => [...document.querySelectorAll('body *')].filter(e => e.getBoundingClientRect().top < innerHeight)
     .map(e => { const s = getComputedStyle(e); return `${e.tagName}.${e.className}:${s.color}|${s.backgroundColor}|${s.fontSize}|${s.display}|${s.height}`; }));
   const png = await pg.screenshot();

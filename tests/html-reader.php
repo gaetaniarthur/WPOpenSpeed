@@ -20,7 +20,7 @@ function wp_parse_url($u, $c = -1) { return parse_url($u, $c); }
 function wp_json_encode($v, $f = 0) { return json_encode($v, $f); }
 function home_url($p = '') { return HOME . $p; }
 function site_url($p = '') { return HOME . $p; }
-function esc_attr($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); }
+function esc_attr($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8', false); } // like WordPress: an existing &amp; is not escaped again
 function wp_unslash($v) { return $v; }
 function wp_upload_dir() { return ['basedir' => ABSPATH . 'uploads']; }
 require __DIR__ . '/../plugin/wp-openspeed/includes/class-openspeed.php';
@@ -138,6 +138,10 @@ $ok(strpos($o, '<img loading="lazy" decoding="async" src="/3.jpg">') !== false &
     'lazy: only real <img> counted (the 3rd gets lazy), real iframe lazy');
 $ok(strpos($o, '<section class="s" data-openspeed-bg="/b3.jpg" style="color:red;">3</section>') !== false && (bool) preg_match('#</section><script data-openspeed-nodelay>\(function\(\)\{var e=.*</script></body></html>$#s', $o),
     'backgrounds: the 3rd real block deferred; loader before the real </body>');
+$o = $lazy($page('', '<picture><source media="(max-width:767px)" srcset="/m.jpg?w=400&amp;q=80 1x"><img loading="eager" src="/p.jpg?w=800&amp;q=80"></picture>'
+    . '<div style="background-image:url(/1.jpg)">1</div><div style="background-image:url(/2.jpg)">2</div><div style="background-image:url(/3.jpg?w=800&amp;q=80)">3</div>'));
+$ok(strpos($o, 'href="/m.jpg?w=400&amp;q=80"') !== false && strpos($o, 'href="/p.jpg?w=800&amp;q=80"') !== false && strpos($o, 'data-openspeed-bg="/3.jpg?w=800&amp;q=80"') !== false
+    && strpos($o, '&amp;amp;') === false, 'URL with &amp; (CDN, resizing): preload and deferred background not escaped twice (esc_attr as in WordPress)');
 
 $t = microtime(true);
 $read($g . ' ');
