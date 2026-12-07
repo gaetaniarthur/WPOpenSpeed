@@ -25,8 +25,6 @@ final class OpenSpeed {
     ];
     /** Images, iframes and backgrounds that must not be lazy loaded (substring of the tag, or #regex#). */
     const DEFAULT_LAZY_EXCLUSIONS = ['fetchpriority', 'skip-lazy', 'no-lazy', 'data-no-lazy', 'googletagmanager.com/ns.html'];
-    /** <script> types that are not executable JavaScript: never touched. */
-    const NON_JS_TYPES = ['application/ld+json', 'application/json', 'speculationrules', 'importmap', 'text/template', 'text/html', 'text/x-template'];
 
     /** Settings (defaults merged with what the panel saved). */
     public static function options() {
@@ -35,7 +33,7 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
-                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0,
+                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
                 'minify_exclusions' => [], 'critical_exclusions' => [],
             ], is_array($saved) ? $saved : []);
@@ -130,7 +128,7 @@ final class OpenSpeed {
             }
             // Last: the critical CSS applies to the final sheet addresses (copies included) and must know which
             // scripts run before the interaction (the ones not delayed enter the signature). Touches only <link>/<style>.
-            if (is_string($html) && (!empty($o['critical_css']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
+            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
                 $html = self::critical($html, $o);
             }
         } catch (\Throwable $e) {
@@ -159,39 +157,414 @@ final class OpenSpeed {
         return false;
     }
 
+    // ------------------------------------------------------------------ HTML reader
+    // Every change to the page goes through this reader (1.3.0). Regular expressions over the raw HTML matched text that
+    // only LOOKS like a tag: a "<link>" inside a script string or a comment, a "<script>" or "<!--" inside an attribute,
+    // a "</head>" inside a string. Some of that was rewritten (changing the JavaScript the visitor gets) and some of it
+    // hid real elements from the critical CSS checks.
+
+    /**
+     * Reads the HTML in one pass, without backtracking (no PCRE limit on large pages), with the browser's tokenizer
+     * rules where they matter here:
+     *  - comments up to "-->" or "--!>" (and the empty "<!-->" and "<!--->"); unclosed, up to the end; "<!DOCTYPE>",
+     *    "<?...>" and "</ x>" are comments up to ">";
+     *  - attributes with double, single or no quotes: "<script", "<!--" or "</head>" inside an attribute is just text;
+     *  - raw text (nothing inside is a tag): script (with the "<!--" / "<script" escape states, which move its end),
+     *    style, textarea, title, xmp, iframe, noembed, noframes, noscript (the browser runs JavaScript) and plaintext;
+     *  - <template> (its content, even nested, is not part of the page) and svg/math (style and script are not raw,
+     *    CDATA exists; an HTML tag the browser moves out of them, including </p> and </br>, closes them, as in the
+     *    browser).
+     * Returns ['tags' => [...], 'hidden' => [[start, end], ...]] (comments), or null. Each tag: n (lowercase name),
+     * i/f (start and end in the HTML), a (attributes: name => [raw value, offset, quote, decoded value]; the first wins,
+     * as in the browser), l (every attribute occurrence, in order: [name, start, end]), x (end tag), p (inside
+     * <template>), e (inside svg/math), r (a real element of the HTML document: neither), c ([start, end] of the
+     * content of script/style/...). Callers: null = cannot be read = nothing changes, or the page is unverifiable.
+     */
+    private static function read_html($html) {
+        static $last = null;
+        if (!is_string($html)) {
+            return null;
+        }
+        if ($last !== null && $last[0] === $html) {
+            return $last[1];
+        }
+        $r = self::read_html_now($html);
+        $last = [$html, $r];
+        return $r;
+    }
+
+    private static function read_html_now($h) {
+        $n = strlen($h);
+        $i = 0;
+        $tags = [];
+        $hidden = [];
+        $tpl = 0;
+        $stack = [];   // open svg/math ('f') and, inside them, the points where it becomes HTML again ('h')
+        $open = [];    // style/script inside svg/math: index of the start tag, for the content
+        $raw = ['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'];
+        $breakout = ['b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl', 'dt', 'em', 'embed', 'h1', 'h2',
+            'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i', 'img', 'li', 'listing', 'menu', 'meta', 'nobr', 'ol', 'p', 'pre', 'ruby',
+            's', 'small', 'span', 'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u', 'ul', 'var'];
+        $integration = ['foreignobject', 'desc', 'title', 'mi', 'mo', 'mn', 'ms', 'mtext'];
+        $until = static function ($needle, $from) use ($h, $n) {
+            $p = strpos($h, $needle, min($from, $n));
+            return $p === false ? $n : $p + strlen($needle);
+        };
+        while ($i < $n) {
+            $lt = strpos($h, '<', $i);
+            if ($lt === false) {
+                break;
+            }
+            $c = $h[$lt + 1] ?? '';
+            $foreign = $stack && end($stack)[1] === 'f';
+            if ($c === '!' || $c === '?') {
+                if ($c === '!' && substr($h, $lt + 2, 2) === '--') {
+                    $p = $lt + 4;
+                    if (($h[$p] ?? '') === '>') {
+                        $f = $p + 1;
+                    } elseif (substr($h, $p, 2) === '->') {
+                        $f = $p + 2;
+                    } else {
+                        $f = min($until('-->', $p), $until('--!>', $p));
+                    }
+                } elseif ($c === '!' && $foreign && substr($h, $lt + 2, 7) === '[CDATA[') {
+                    $f = $until(']]>', $lt + 9);
+                } else {
+                    $f = $until('>', $lt + 2);
+                }
+                $hidden[] = [$lt, $f];
+                $i = $f;
+                continue;
+            }
+            $close = $c === '/';
+            $p = $close ? $lt + 2 : $lt + 1;
+            $d = $h[$p] ?? '';
+            if ($d === '' || !ctype_alpha($d)) {
+                if ($close && $d === '>') {
+                    $i = $p + 1;
+                    continue;
+                }
+                if ($close && $d !== '') {
+                    $f = $until('>', $p);
+                    $hidden[] = [$lt, $f];
+                    $i = $f;
+                    continue;
+                }
+                $i = $lt + 1;   // a lone "<" is text
+                continue;
+            }
+            $t = self::read_tag($h, $p);
+            if ($t === null) {
+                break;   // end of file inside the tag: the browser drops the tag
+            }
+            [$name, $end, $at, $self] = $t;
+            // HTML the browser moves out of svg/math (including </p> and </br>): the open svg/math close up to the point
+            // where it is HTML again, and the tag goes on as HTML, as in the browser.
+            if ($foreign && (($close && ($name === 'p' || $name === 'br')) || (!$close && (in_array($name, $breakout, true)
+                || ($name === 'font' && (isset($at['color']) || isset($at['face']) || isset($at['size']))))))) {
+                while ($stack && end($stack)[1] === 'f') {
+                    array_pop($stack);
+                }
+                $open = [];
+                $foreign = false;
+            }
+            $tag = ['n' => $name, 'i' => $lt, 'f' => $end, 'a' => $at, 'l' => $t[4], 'x' => $close, 'p' => $tpl > 0, 'e' => $foreign, 'r' => $tpl === 0 && !$foreign];
+            $i = $end;
+            if ($close) {
+                if ($foreign && ($name === 'style' || $name === 'script') && isset($open[$name])) {
+                    $tags[$open[$name]]['c'] = [$tags[$open[$name]]['f'], $lt];
+                    unset($open[$name]);
+                }
+                if (!$foreign && $name === 'template' && $tpl > 0) {
+                    $tpl--;
+                }
+                for ($k = count($stack) - 1; $k >= 0; $k--) {
+                    if ($stack[$k][0] === $name) {
+                        array_splice($stack, $k);
+                        break;
+                    }
+                }
+                $tags[] = $tag;
+                continue;
+            }
+            if ($foreign) {
+                if (!$self) {
+                    if ($name === 'svg' || $name === 'math') {
+                        $stack[] = [$name, 'f'];
+                    } elseif (in_array($name, $integration, true)
+                        || ($name === 'annotation-xml' && in_array(strtolower($at['encoding'][3] ?? ''), ['text/html', 'application/xhtml+xml'], true))) {
+                        $stack[] = [$name, 'h'];
+                    } elseif ($name === 'style' || $name === 'script') {
+                        $open[$name] = count($tags);
+                    }
+                }
+                $tags[] = $tag;
+                continue;
+            }
+            if ($name === 'svg' || $name === 'math') {
+                if (!$self) {
+                    $stack[] = [$name, 'f'];
+                }
+                $tags[] = $tag;
+                continue;
+            }
+            if ($name === 'template') {
+                $tpl++;
+            }
+            if (!in_array($name, $raw, true)) {
+                $tags[] = $tag;
+                continue;
+            }
+            if ($name === 'plaintext') {
+                $tag['c'] = [$end, $n];
+                $tags[] = $tag;
+                break;
+            }
+            $fe = $name === 'script' ? self::script_end($h, $end) : self::raw_end($h, $end, $name);
+            if ($fe === false) {
+                return null;
+            }
+            $tag['c'] = [$end, $fe ?? $n];
+            $tags[] = $tag;
+            if ($fe === null) {
+                break;   // never closed: the rest of the file is content
+            }
+            $t = self::read_tag($h, $fe + 2);
+            if ($t === null) {
+                break;
+            }
+            $tags[] = ['n' => $t[0], 'i' => $fe, 'f' => $t[1], 'a' => $t[2], 'l' => $t[4], 'x' => true, 'p' => $tpl > 0, 'e' => false, 'r' => $tpl === 0];
+            $i = $t[1];
+        }
+        return ['tags' => $tags, 'hidden' => $hidden];
+    }
+
+    /** One tag from its name ($p): [name, end, attributes, self-closing, occurrences], or null (end of file inside it). */
+    private static function read_tag($h, $p) {
+        $n = strlen($h);
+        $ws = "\t\n\f\r ";
+        $k = strcspn($h, $ws . '/>', $p);
+        $name = strtolower(substr($h, $p, $k));
+        $j = $p + $k;
+        $at = [];
+        $list = [];
+        while (true) {
+            $s = $j < $n ? strspn($h, $ws . '/', $j) : 0;
+            $j += $s;
+            if ($j >= $n) {
+                return null;
+            }
+            if ($h[$j] === '>') {
+                return [$name, $j + 1, $at, $s > 0 && $h[$j - 1] === '/', $list];
+            }
+            $a = $j;
+            $j += 1 + ($j + 1 < $n ? strcspn($h, $ws . '/>=', $j + 1) : 0);
+            $an = strtolower(substr($h, $a, $j - $a));
+            $j += $j < $n ? strspn($h, $ws, $j) : 0;
+            $v = ['', -1, '', ''];
+            if (($h[$j] ?? '') === '=') {
+                $j++;
+                $j += $j < $n ? strspn($h, $ws, $j) : 0;
+                $q = $h[$j] ?? '';
+                if ($q === '') {
+                    return null;
+                }
+                if ($q === '"' || $q === "'") {
+                    $f = strpos($h, $q, $j + 1);
+                    if ($f === false) {
+                        return null;
+                    }
+                    $v = [substr($h, $j + 1, $f - $j - 1), $j + 1, $q];
+                    $j = $f + 1;
+                } elseif ($q !== '>') {
+                    $l = strcspn($h, $ws . '>', $j);
+                    $v = [substr($h, $j, $l), $j, ''];
+                    $j += $l;
+                }
+                $v[3] = html_entity_decode($v[0], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            }
+            if (!isset($at[$an])) {
+                $at[$an] = $v;
+            }
+            $list[] = [$an, $a, $j];
+        }
+    }
+
+    /** Where the "</name" that closes raw text (style, textarea...) starts; null when it never closes. */
+    private static function raw_end($h, $from, $name) {
+        $l = strlen($name) + 2;
+        while (($p = stripos($h, '</' . $name, $from)) !== false) {
+            $c = $h[$p + $l] ?? '';
+            if ($c === '') {
+                return null;
+            }
+            if (strpos("\t\n\f\r />", $c) !== false) {
+                return $p;
+            }
+            $from = $p + 1;
+        }
+        return null;
+    }
+
+    /**
+     * Where the "</script" that closes the script starts, with the browser's states: after "<!--" (escaped), a
+     * "<script" makes it double escaped and the next "</script" only goes back to escaped; "-->" goes back to normal.
+     * null: never closes; false: regular expression error (page not read).
+     */
+    private static function script_end($h, $from) {
+        $e = 0;   // 0 normal, 1 escaped, 2 double escaped
+        while (true) {
+            $r = preg_match('#<!--|-->|<(/?)script(?=[\t\n\f\r />])#i', $h, $m, PREG_OFFSET_CAPTURE, $from);
+            if ($r === false) {
+                return false;
+            }
+            if ($r === 0) {
+                return null;
+            }
+            [$s, $p] = $m[0];
+            if ($s === '<!--') {
+                if ($e === 0) {
+                    $e = 1;
+                }
+                $from = $p + 2;   // its "--" also closes ("<!-->")
+                continue;
+            }
+            if ($s === '-->') {
+                $e = 0;
+                $from = $p + 3;
+                continue;
+            }
+            if (($m[1][0] ?? '') === '/') {
+                if ($e !== 2) {
+                    return $p;
+                }
+                $e = 1;
+            } elseif ($e === 1) {
+                $e = 2;
+            }
+            $from = $p + 2;
+        }
+    }
+
+    /** Index of the real <head> start tag and offset of the real "</head>": [index, offset], or null. */
+    private static function head_range($d) {
+        if (!is_array($d)) {
+            return null;
+        }
+        $start = null;
+        foreach ($d['tags'] as $k => $t) {
+            if (!$t['r'] || $t['n'] !== 'head') {
+                continue;
+            }
+            if (!$t['x'] && $start === null) {
+                $start = $k;
+            } elseif ($t['x'] && $start !== null) {
+                return [$start, $t['i']];
+            }
+        }
+        return null;
+    }
+
+    /** Offset of the first real "</body>", or null. */
+    private static function body_end($d) {
+        foreach ($d['tags'] as $t) {
+            if ($t['n'] === 'body' && $t['x'] && $t['r']) {
+                return $t['i'];
+            }
+        }
+        return null;
+    }
+
+    /** Real <link> elements between the <head> start and end tags. */
+    private static function head_links(array $d, array $c) {
+        $out = [];
+        for ($k = $c[0] + 1, $q = count($d['tags']); $k < $q && $d['tags'][$k]['i'] < $c[1]; $k++) {
+            $t = $d['tags'][$k];
+            if ($t['r'] && !$t['x'] && $t['n'] === 'link') {
+                $out[] = $t;
+            }
+        }
+        return $out;
+    }
+
+    private static function has_token($value, $token) {
+        return in_array(strtolower($token), preg_split('#[\t\n\f\r ]+#', strtolower(trim((string) $value))) ?: [], true);
+    }
+
+    /** A real font preload (<link rel=preload as=font>). */
+    private static function is_font_preload(array $t) {
+        return $t['r'] && !$t['x'] && $t['n'] === 'link' && self::has_token($t['a']['rel'][3] ?? '', 'preload')
+            && strtolower(trim($t['a']['as'][3] ?? '')) === 'font';
+    }
+
+    /**
+     * Applies [offset, length, replacement] edits from the end to the start (earlier offsets stay valid); at the same
+     * offset, the removal before the insertion.
+     */
+    private static function apply_edits($html, array $edits) {
+        usort($edits, static fn($a, $b) => ($b[0] <=> $a[0]) ?: ($b[1] <=> $a[1]));
+        foreach ($edits as [$p, $l, $s]) {
+            $html = substr_replace($html, $s, $p, $l);
+        }
+        return $html;
+    }
+
+    /**
+     * Delays the real scripts until the first interaction. type, src and data-openspeed-nodelay come from the reader
+     * (any quoting; "type=" or "src=" inside another attribute does not count) and the tag is rewritten by their
+     * offsets; only the start tag changes. A <script> inside <template> is left alone (the page does not see it; it
+     * runs when cloned). HTML that cannot be read: nothing is delayed.
+     */
     private static function delay_scripts($html) {
-        $n = 0;
+        $d = self::read_html($html);
+        if ($d === null) {
+            return $html;
+        }
         $exclusions = self::list_option('delay_exclusions');
-        $html = preg_replace_callback('#<script\b([^>]*)>(.*?)</script>#is', static function ($m) use (&$n, $exclusions) {
-            $attrs = $m[1];
-            $body = $m[2];
-            // (?<![\w-]) keeps data-type= / data-src= from matching.
-            $type = preg_match('#(?<![\w-])type\s*=\s*["\']?([^"\'\s>]+)#i', $attrs, $t) ? strtolower($t[1]) : '';
-            if ($type !== '' && !in_array($type, ['text/javascript', 'module', 'application/javascript'], true)) {
-                return $m[0];
+        $n = 0;
+        $edits = [];
+        $tags = $d['tags'];
+        foreach ($tags as $k => $t) {
+            if ($t['n'] !== 'script' || $t['x'] || !$t['r'] || !isset($t['c'])) {
+                continue;
             }
-            if (in_array($type, self::NON_JS_TYPES, true) || stripos($attrs, 'data-openspeed-nodelay') !== false) {
-                return $m[0];
+            $closing = $tags[$k + 1] ?? null;
+            if (!$closing || !$closing['x'] || $closing['n'] !== 'script' || $closing['i'] !== $t['c'][1]) {
+                continue;   // no </script>
             }
-            $src = preg_match('#(?<![\w-])src\s*=\s*["\']([^"\']+)#i', $attrs, $s) ? $s[1] : '';
+            $at = $t['a'];
+            $attrs = substr($html, $t['i'] + 7, $t['f'] - 1 - ($t['i'] + 7));
+            $body = substr($html, $t['c'][0], $t['c'][1] - $t['c'][0]);
+            $type = strtolower(trim($at['type'][3] ?? ''));
+            if (($type !== '' && !in_array($type, ['text/javascript', 'module', 'application/javascript'], true)) || isset($at['data-openspeed-nodelay'])) {
+                continue;
+            }
+            $src = (string) ($at['src'][0] ?? '');
             if (self::excluded($src !== '' ? $src : $body, $exclusions) || ($src === '' && self::excluded($attrs, $exclusions))) {
-                return $m[0];
+                continue;
             }
             if ($src === '' && trim($body) === '') {
-                return $m[0];
+                continue;
             }
-            $new = preg_replace('#(?<![\w-])type\s*=\s*["\']?[^"\'\s>]+["\']?#i', '', $attrs);
-            if ($src !== '') {
-                $new = preg_replace('#(?<![\w-])src\s*=#i', 'data-openspeed-src=', $new);
+            // Every type goes; every src becomes data-openspeed-src (a second src would start to count).
+            $tag = substr($html, $t['i'], $t['f'] - $t['i']);
+            foreach (array_reverse($t['l']) as [$name, $start, $stop]) {
+                $start -= $t['i'];
+                $stop -= $t['i'];
+                if ($name === 'type') {
+                    $tag = substr($tag, 0, $start) . substr($tag, $stop);
+                } elseif ($name === 'src' && $src !== '') {
+                    $tag = substr($tag, 0, $start) . 'data-openspeed-src' . substr($tag, $start + 3);
+                }
             }
             $extra = ' type="text/openspeed-delayed"' . ($type === 'module' ? ' data-openspeed-type="module"' : '');
             $n++;
-            return '<script' . $extra . $new . '>' . $body . '</script>';
-        }, $html);
-        if ($n > 0 && is_string($html)) {
-            $html = preg_replace('#</body>#i', self::loader_js() . '</body>', $html, 1);
+            $edits[] = [$t['i'], $t['f'] - $t['i'], '<script' . $extra . substr($tag, 7)];
         }
-        return $html;
+        if ($n > 0) {   // the loader before the real </body> (without one, at the end)
+            $edits[] = [self::body_end($d) ?? strlen($html), 0, self::loader_js()];
+        }
+        return self::apply_edits($html, $edits);
     }
 
     /**
@@ -208,28 +581,55 @@ final class OpenSpeed {
      * <source> with its media query, and a negated media query for the <img>, so a phone downloads only its version.
      */
     private static function preload_lcp($html) {
-        if (!preg_match('#<picture\b[^>]*>(.*?)</picture>#is', $html, $p)) {
+        // The real <picture>, <img>, <source> and </head> (1.3.0): a "<picture>" in a comment or a script string is not
+        // preloaded, and the preload goes before the real </head>.
+        $d = self::read_html($html);
+        $hr = self::head_range($d);
+        if ($hr === null) {
             return $html;
         }
-        if (!preg_match('#<img\b[^>]*(fetchpriority=["\']high|loading=["\']eager)[^>]*>#i', $p[1], $img)) {
+        $tags = $d['tags'];
+        $n = count($tags);
+        for ($k = 0; $k < $n && !($tags[$k]['n'] === 'picture' && !$tags[$k]['x'] && $tags[$k]['r']); $k++) {
+            continue;
+        }
+        if ($k >= $n) {
+            return $html;
+        }
+        $inside = [];   // real tags up to </picture> (or the end)
+        for ($k++; $k < $n && !($tags[$k]['n'] === 'picture' && $tags[$k]['x']); $k++) {
+            if ($tags[$k]['r'] && !$tags[$k]['x']) {
+                $inside[] = $tags[$k];
+            }
+        }
+        $img = null;
+        foreach ($inside as $t) {
+            if ($t['n'] === 'img' && (strtolower($t['a']['fetchpriority'][3] ?? '') === 'high' || strtolower($t['a']['loading'][3] ?? '') === 'eager')) {
+                $img = $t;
+                break;
+            }
+        }
+        if ($img === null) {
             return $html;
         }
         $links = [];
         $medias = [];
-        if (preg_match_all('#<source\b[^>]*>#i', $p[1], $ss)) {
-            foreach ($ss[0] as $s) {
-                if (!preg_match('#\bmedia=["\']([^"\']+)#i', $s, $md) || !preg_match('#\bsrcset=["\']([^"\'\s,]+)#i', $s, $sr)) {
-                    continue;
-                }
-                $medias[] = $md[1];
-                $links[] = '<link rel="preload" as="image" href="' . esc_attr($sr[1]) . '" media="' . esc_attr($md[1]) . '" fetchpriority="high">';
+        foreach ($inside as $s) {
+            if ($s['n'] !== 'source' || !isset($s['a']['media'], $s['a']['srcset']) || $s['a']['media'][0] === '') {
+                continue;
             }
+            $first = preg_split('#[\s,]+#', trim($s['a']['srcset'][0]))[0] ?? '';
+            if ($first === '') {
+                continue;
+            }
+            $medias[] = $s['a']['media'][0];
+            $links[] = '<link rel="preload" as="image" href="' . esc_attr($first) . '" media="' . esc_attr($s['a']['media'][0]) . '" fetchpriority="high">';
         }
-        if (preg_match('#(?<![\w-])src=["\']([^"\']+)#i', $img[0], $src)) {
+        if (($img['a']['src'][0] ?? '') !== '') {
             $neg = count($medias) === 1 ? ' media="' . esc_attr('not all and ' . $medias[0]) . '"' : '';
-            $links[] = '<link rel="preload" as="image" href="' . esc_attr($src[1]) . '"' . $neg . ' fetchpriority="high">';
+            $links[] = '<link rel="preload" as="image" href="' . esc_attr($img['a']['src'][0]) . '"' . $neg . ' fetchpriority="high">';
         }
-        return $links ? preg_replace('#</head>#i', implode('', $links) . '</head>', $html, 1) : $html;
+        return $links ? substr_replace($html, implode('', $links), $hr[1], 0) : $html;
     }
 
     private static function lazy_and_lcp($html) {
@@ -240,50 +640,68 @@ final class OpenSpeed {
         if (empty($o['lazyload']) || !is_string($html)) {
             return $html;
         }
+        // The real <img>, <iframe>, blocks with a background and </body> (1.3.0): an "<img>" in a script string, a comment
+        // or an attribute is neither changed nor counted. The decision rules are the same, on the text of the real tag.
+        $d = self::read_html($html);
+        if ($d === null) {
+            return $html;
+        }
         $exclusions = self::list_option('lazy_exclusions');
-        $has_priority = stripos($html, 'fetchpriority="high"') !== false || stripos($html, "fetchpriority='high'") !== false;
+        $real = array_values(array_filter($d['tags'], static fn($t) => $t['r'] && !$t['x']));
+        $has_priority = (bool) array_filter($real, static fn($t) => strtolower($t['a']['fetchpriority'][3] ?? '') === 'high');
+        $edits = [];
         $i = 0;
-        // The first image gets fetchpriority="high" (unless the page already marks one); the first two are never lazy.
-        $html = preg_replace_callback('#<img\b[^>]*>#i', static function ($m) use (&$i, $has_priority, $exclusions) {
-            $tag = $m[0];
-            $i++;
-            if ($i === 1 && !$has_priority && stripos($tag, 'fetchpriority') === false) {
-                $tag = preg_replace('#\sloading\s*=\s*["\']?lazy["\']?#i', '', $tag);
-                return preg_replace('#^<img\b#i', '<img fetchpriority="high"', $tag);
-            }
-            if ($i <= 2 || stripos($tag, 'loading=') !== false || self::excluded($tag, $exclusions)) {
-                return $tag;
-            }
-            return preg_replace('#^<img\b#i', '<img loading="lazy"' . (stripos($tag, 'decoding=') === false ? ' decoding="async"' : ''), $tag);
-        }, $html);
-        // Iframes (videos, maps). A hidden iframe (inside <noscript>, display:none) is left alone: lazy would never load it.
-        $html = preg_replace_callback('#<iframe\b[^>]*>#i', static function ($m) use ($exclusions) {
-            $tag = $m[0];
-            if (stripos($tag, 'loading=') !== false || self::excluded($tag, $exclusions) || preg_match('#display\s*:\s*none#i', $tag)) {
-                return $tag;
-            }
-            return preg_replace('#^<iframe\b#i', '<iframe loading="lazy"', $tag);
-        }, (string) $html);
-        // Inline backgrounds (style="background-image:url(...)"), as page builders print them. The first two stay.
         $b = 0;
-        $html = preg_replace_callback('#(<(?:div|section|a|span|figure)\b[^>]*?)\sstyle="([^"]*?)background-image:\s*url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)\s*;?([^"]*)"#i', static function ($m) use (&$b, $exclusions) {
-            $b++;
-            if ($b <= 2 || self::excluded($m[0], $exclusions) || stripos($m[1], 'data-openspeed-bg') !== false
-                || stripos($m[2] . $m[4], 'url(') !== false || preg_match('#^\s*!\s*important#i', $m[4])) {
-                return $m[0];
+        foreach ($real as $t) {
+            $tag = substr($html, $t['i'], $t['f'] - $t['i']);
+            if ($t['n'] === 'img') {
+                // The first image gets fetchpriority="high" (unless the page already marks one); the first two are never lazy.
+                $i++;
+                if ($i === 1 && !$has_priority && !isset($t['a']['fetchpriority'])) {
+                    $new = preg_replace('#\sloading\s*=\s*["\']?lazy["\']?#i', '', '<img fetchpriority="high"' . substr($tag, 4));
+                    $edits[] = [$t['i'], $t['f'] - $t['i'], $new];
+                    continue;
+                }
+                if ($i <= 2 || isset($t['a']['loading']) || self::excluded($tag, $exclusions)) {
+                    continue;
+                }
+                $edits[] = [$t['i'] + 4, 0, ' loading="lazy"' . (isset($t['a']['decoding']) ? '' : ' decoding="async"')];
+            } elseif ($t['n'] === 'iframe') {
+                // Iframes (videos, maps). A hidden iframe (display:none) is left alone: lazy would never load it.
+                if (isset($t['a']['loading']) || self::excluded($tag, $exclusions) || preg_match('#display\s*:\s*none#i', $t['a']['style'][3] ?? '')) {
+                    continue;
+                }
+                $edits[] = [$t['i'] + 7, 0, ' loading="lazy"'];
+            } elseif (in_array($t['n'], ['div', 'section', 'a', 'span', 'figure'], true) && ($t['a']['style'][2] ?? '') === '"'
+                && preg_match('#^(.*?)background-image:\s*url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)\s*;?(.*)$#is', $t['a']['style'][0], $m)) {
+                // Inline backgrounds (style="background-image:url(...)"), as page builders print them. The first two stay.
+                $b++;
+                if ($b <= 2 || self::excluded($tag, $exclusions) || isset($t['a']['data-openspeed-bg'])
+                    || stripos($m[1] . $m[3], 'url(') !== false || preg_match('#^\s*!\s*important#i', $m[3])) {
+                    continue;
+                }
+                $rest = trim($m[1] . $m[3]);
+                foreach ($t['l'] as [$name, $start, $stop]) {
+                    if ($name !== 'style') {
+                        continue;
+                    }
+                    if ($start > $t['i'] && strpos("\t\n\f\r ", $html[$start - 1]) !== false) {
+                        $start--;
+                    }
+                    $edits[] = [$start, $stop - $start, ' data-openspeed-bg="' . esc_attr($m[2]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '')];
+                    break;
+                }
             }
-            $rest = trim($m[2] . $m[4]);
-            return $m[1] . ' data-openspeed-bg="' . esc_attr($m[3]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '');
-        }, (string) $html);
-        if (is_string($html) && $b > 2 && strpos($html, 'data-openspeed-bg=') !== false) {
-            $js = '<script data-openspeed-nodelay>(function(){var e=[].slice.call(document.querySelectorAll("[data-openspeed-bg]"));'
+        }
+        $end = self::body_end($d);
+        if ($b > 2 && $end !== null && array_filter($edits, static fn($e) => strpos($e[2], 'data-openspeed-bg=') !== false)) {
+            $edits[] = [$end, 0, '<script data-openspeed-nodelay>(function(){var e=[].slice.call(document.querySelectorAll("[data-openspeed-bg]"));'
                 . 'function s(x){x.style.backgroundImage="url(\""+x.getAttribute("data-openspeed-bg")+"\")";x.removeAttribute("data-openspeed-bg")}'
                 . 'if(!("IntersectionObserver" in window)){e.forEach(s);return}'
                 . 'var o=new IntersectionObserver(function(v){v.forEach(function(i){if(i.isIntersecting){s(i.target);o.unobserve(i.target)}})},{rootMargin:"300px"});'
-                . 'e.forEach(function(x){o.observe(x)})})();</script>';
-            $html = preg_replace('#</body>#i', $js . '</body>', $html, 1);
+                . 'e.forEach(function(x){o.observe(x)})})();</script>'];
         }
-        return $html;
+        return self::apply_edits($html, $edits);
     }
 
     // ------------------------------------------------------------------ Minified copies
@@ -407,71 +825,76 @@ final class OpenSpeed {
         return substr($u, 0, $pos) . $new . (isset($p['query']) ? '?' . $p['query'] : '');
     }
 
-    /** Attributes of a tag, quotes respected: [lowercase name => [value, offset of the value, quote]]. */
-    private static function attributes($tag) {
-        $out = [];
-        if (preg_match_all('#\s([^\s=>"\'/]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>"\']+)))?#', $tag, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
-            foreach ($m as $a) {
-                $name = strtolower($a[1][0]);
-                if (isset($out[$name])) {
-                    continue;   // like the browser: the first one wins
-                }
-                foreach ([2 => '"', 3 => "'", 4 => ''] as $i => $q) {
-                    if (isset($a[$i]) && $a[$i][1] >= 0) {
-                        $out[$name] = [$a[$i][0], $a[$i][1], $q];
-                        continue 2;
-                    }
-                }
-                $out[$name] = ['', -1, ''];
-            }
-        }
-        return $out;
-    }
-
     /**
-     * Swaps href/src of <link> and <script> of this site for the minified copy. The tag is read whole, quotes respected
-     * (a ">" inside title="A > B" does not end the tag). Left alone: tags with integrity (SRI hashes the original),
-     * type="module", rel="modulepreload" and data-openspeed-nominify.
+     * Swaps href/src of the real <link> and <script> of this site for the minified copy (1.3.0: through the reader; a
+     * "<link href=...css>" written in a script string, a comment or an attribute is no longer rewritten). The content of
+     * <template> (it becomes page when cloned) and of <noscript> (the page of visitors without JavaScript) is read as
+     * HTML and swapped too. Left alone: tags with integrity (SRI hashes the original), type="module",
+     * rel="modulepreload" and data-openspeed-nominify.
      */
     private static function swap_minified($html, array $o) {
         if (!self::min_files()) {
             return $html;
         }
+        $d = self::read_html($html);
+        if ($d === null) {
+            return $html;
+        }
         $css = !empty($o['minify_css']);
         $js = !empty($o['minify_js']);
-        return preg_replace_callback('#<(link|script)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>#i', static function ($m) use ($css, $js) {
-            $tag = $m[0];
-            $at = self::attributes(substr($tag, 1 + strlen($m[1]), -1));
-            $shift = 1 + strlen($m[1]);
+        $tags = $d['tags'];
+        foreach ($d['tags'] as $t) {   // <noscript> content: read on its own, offsets shifted to its start
+            if ($t['n'] === 'noscript' && !$t['x'] && $t['r'] && isset($t['c'])) {
+                $dn = self::read_html(substr($html, $t['c'][0], $t['c'][1] - $t['c'][0]));
+                if ($dn === null) {
+                    continue;
+                }
+                foreach ($dn['tags'] as $u) {
+                    $u['i'] += $t['c'][0];
+                    $u['f'] += $t['c'][0];
+                    foreach ($u['a'] as $k => $v) {
+                        if ($v[1] >= 0) {
+                            $u['a'][$k][1] += $t['c'][0];
+                        }
+                    }
+                    $tags[] = $u;
+                }
+            }
+        }
+        $edits = [];
+        foreach ($tags as $t) {
+            if ($t['x'] || $t['e'] || ($t['n'] !== 'link' && $t['n'] !== 'script')) {
+                continue;
+            }
+            $at = $t['a'];
             if (isset($at['integrity']) || isset($at['data-openspeed-nominify'])
                 || strtolower(trim($at['type'][0] ?? '')) === 'module'
                 || preg_match('#(^|\s)modulepreload(\s|$)#i', $at['rel'][0] ?? '')) {
-                return $tag;
+                continue;
             }
-            $name = strtolower($m[1]) === 'link' ? 'href' : 'src';
+            $name = $t['n'] === 'link' ? 'href' : 'src';
             if (!isset($at[$name]) || $at[$name][2] === '' || $at[$name][1] < 0) {
-                return $tag;   // quoted values only
+                continue;   // quoted values only
             }
             [$url, $pos] = $at[$name];
             $path = (string) wp_parse_url(html_entity_decode($url, ENT_QUOTES | ENT_HTML5), PHP_URL_PATH);
             $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
             if (!(($ext === 'css' && $css) || ($ext === 'js' && $js))) {
-                return $tag;
+                continue;
             }
             $newurl = self::minified_url($url);
             if ($newurl === null) {
-                return $tag;
+                continue;
             }
-            $pos += $shift;
-            $swapped = substr($tag, 0, $pos) . esc_attr($newurl) . substr($tag, $pos + strlen($url));
+            $edits[] = [$pos, strlen($url), esc_attr($newurl)];
             // The "never delay" list matches addresses (jquery.js, regexes...), and the copy's address differs
             // (/openspeed-min/.../file.<hash>.js). So it is decided HERE, on the original address, with the same rule
             // the delay would use; the result travels as data-openspeed-nodelay, which the delay respects.
             if ($name === 'src' && !isset($at['data-openspeed-nodelay']) && self::excluded($url, self::list_option('delay_exclusions'))) {
-                $swapped = '<script data-openspeed-nodelay' . substr($swapped, strlen('<script'));
+                $edits[] = [$t['i'] + 7, 0, ' data-openspeed-nodelay'];
             }
-            return $swapped;
-        }, $html);
+        }
+        return self::apply_edits($html, $edits);
     }
 
     /** Summary for the panel, with the same validity rule as the site. */
@@ -502,7 +925,10 @@ final class OpenSpeed {
     // as always, with its CSS blocking, and a new generation is requested.
     // The generator asks for the page with ?openspeed-nocritical=1: it comes without critical CSS and with a marker
     // (state, signature and sheets), so the rule of which sheets qualify lives only here.
-    const CRITICAL_VERSION = 1;
+    // 2 (1.3.0): sheets and signature through the HTML reader; the marker comes without the font preloads and with the
+    // count of delayed scripts. Version 1 files no longer apply (the page is served without critical CSS and a new
+    // generation is requested).
+    const CRITICAL_VERSION = 2;
     const CRITICAL_PARAM = 'openspeed-nocritical';
 
     /** Path of the current request, without the query; null when it is not a plain path. */
@@ -513,113 +939,113 @@ final class OpenSpeed {
         return ($c === '' || $c[0] !== '/' || strpos($c, '..') !== false || strpos($c, "\0") !== false) ? null : $c;
     }
 
-    /** The HTML with every <noscript> block blanked out (same length, so offsets still apply). */
-    private static function without_noscript($html) {
-        return preg_replace_callback('#<noscript\b.*?</noscript>#is', static fn($m) => str_repeat(' ', strlen($m[0])), $html);
-    }
-
     /**
-     * Sheets that may get critical CSS: <link rel=stylesheet> in the <head> (outside <noscript>), of this site, with a
-     * quoted href, without onload (those already load without blocking), not media=print, with a simple media query
-     * and without data-openspeed-nocritical. Returns [[offset, length, decoded href, media], ...], or null without <head>.
+     * Sheets that may get critical CSS: real <link rel=stylesheet> elements of the <head>, of this site, with a quoted
+     * href, without onload (those already load without blocking), not media=print, with a simple media query and
+     * without data-openspeed-nocritical. Returns [[offset, length, decoded href, media, media attribute ranges in the
+     * tag, id], ...], or null without a real <head>...</head> (or when the page cannot be read).
      */
     private static function critical_sheets($html) {
-        if (!preg_match('#<head\b[^>]*>(.*?)</head>#is', $html, $h, PREG_OFFSET_CAPTURE)) {
+        $d = self::read_html($html);
+        $hr = self::head_range($d);
+        if ($hr === null) {
             return null;
         }
-        [$head, $start] = $h[1];
-        $visible = self::without_noscript($head);
-        if (!is_string($visible) || !preg_match_all('#<link\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>#i', $visible, $mm, PREG_OFFSET_CAPTURE)) {
-            return [];
-        }
         $out = [];
-        foreach ($mm[0] as [$tag, $pos]) {
-            $at = self::attributes(substr($tag, 5, -1));
-            if (!preg_match('#(^|\s)stylesheet(\s|$)#i', $at['rel'][0] ?? '') || isset($at['onload']) || isset($at['data-openspeed-nocritical'])
+        foreach (self::head_links($d, $hr) as $t) {
+            $at = $t['a'];
+            if (!self::has_token($at['rel'][3] ?? '', 'stylesheet') || isset($at['onload']) || isset($at['data-openspeed-nocritical'])
                 || !isset($at['href']) || $at['href'][2] === '') {
                 continue;
             }
-            $media = strtolower(trim($at['media'][0] ?? 'all')) ?: 'all';
+            $media = strtolower(trim($at['media'][3] ?? 'all')) ?: 'all';
             if ($media === 'print' || !preg_match('#^[\w\s(),:./-]{1,200}$#', $media)) {
                 continue;
             }
-            $href = html_entity_decode($at['href'][0], ENT_QUOTES | ENT_HTML5);
+            $href = $at['href'][3];
             $p = wp_parse_url($href);
             if (!is_array($p) || empty($p['path']) || self::site_rel($p) === null) {
                 continue;
             }
-            $out[] = [$start + $pos, strlen($tag), $href, $media];
+            $medias = array_map(static fn($x) => [$x[1] - $t['i'], $x[2] - $t['i']], array_values(array_filter($t['l'], static fn($x) => $x[0] === 'media')));
+            $out[] = [$t['i'], $t['f'] - $t['i'], $href, $media, $medias, (string) ($at['id'][3] ?? '')];
         }
         return $out;
     }
 
     /**
-     * Everything on the page that can change the first screen and lives in a file: every stylesheet (<link
-     * rel=stylesheet> and <link rel=preload as=style>, outside <noscript>, head or body, including the ones that load
-     * without blocking or are marked data-openspeed-nocritical) and every script that runs before the interaction (not
-     * delayed: inline by its content, external by the hash of its file). Returns [list, first problem or null].
+     * Everything on the page that can change the first screen and lives in a file: every real stylesheet (<link
+     * rel=stylesheet> and <link rel=preload as=style>, head or body, including the ones that load without blocking or
+     * are marked data-openspeed-nocritical) and every script that runs before the interaction (not delayed: inline by
+     * its content, external by the hash of its file). Returns [list, first problem or null].
      * Checkable = of this site, path ending in .css/.js, file on disk (the minified copy or the original), and a sheet
      * without @import (the imported file could change without this hash changing). A sheet or script that cannot be
      * checked (served by PHP, third party, no file) could change what the first screen shows and, with it, which rules
-     * of the OTHER sheets are critical: the whole page gets no critical CSS. A <style> with @import and a
-     * type="module" script (it imports other files) cannot be checked either. What not even the HTML shows (CSS or
-     * files loaded by a script) is checked by the generator in the browser.
+     * of the OTHER sheets are critical: the whole page gets no critical CSS. A <style> with @import, a type="module"
+     * script (it imports other files) and a page the reader cannot read cannot be checked either. What not even the
+     * HTML shows (CSS or files loaded by a script) is checked by the generator in the browser.
      */
     private static function page_files($html) {
-        $visible = self::without_noscript($html);
-        $list = [];
-        $bad = null;
-        if (!is_string($visible)) {
-            return [$list, 'page could not be read'];
+        $d = self::read_html($html);
+        if ($d === null) {
+            return [[], 'page could not be read'];
         }
-        if (preg_match_all('#<style\b[^>]*>(.*?)</style>#is', $visible, $ss)) {
-            foreach ($ss[1] as $css) {
-                if (stripos($css, '@import') !== false) {
-                    $bad = '<style> with @import';
-                    break;
-                }
+        $scripts = [];
+        $links = [];
+        $bad_import = null;
+        $bad_script = null;
+        $bad_link = null;
+        foreach ($d['tags'] as $t) {
+            if ($t['x'] || $t['p']) {
+                continue;   // end tags; <template> content is not part of the page
             }
-        }
-        if (preg_match_all('#<script\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>(.*?)</script>#is', $visible, $sc, PREG_SET_ORDER)) {
-            foreach ($sc as $x) {
-                $at = self::attributes($x[1]);
-                $type = strtolower(trim($at['type'][0] ?? ''));
+            $at = $t['a'];
+            $body = isset($t['c']) ? substr($html, $t['c'][0], $t['c'][1] - $t['c'][0]) : null;
+            if ($t['n'] === 'style') {
+                if ($bad_import === null && ($body === null || stripos($body, '@import') !== false)) {
+                    $bad_import = '<style> with @import';
+                }
+            } elseif ($t['n'] === 'script') {
+                if ($t['e']) {   // svg script: runs; a file (href) cannot be checked
+                    if (isset($at['href']) || isset($at['xlink:href']) || $body === null) {
+                        $bad_script = $bad_script ?? 'svg script with a file or never closed';
+                    } else {
+                        $scripts[] = ['script', hash('sha256', $body)];
+                    }
+                    continue;
+                }
+                $type = strtolower(trim($at['type'][3] ?? ''));
                 if ($type !== '' && !in_array($type, ['text/javascript', 'application/javascript', 'module'], true)) {
                     continue;   // delayed, JSON, templates
                 }
                 if ($type === 'module') {
-                    $bad = $bad ?? 'script type=module (imports other files)';
+                    $bad_script = $bad_script ?? 'script type=module (imports other files)';
                     continue;
                 }
                 if (isset($at['src'])) {
-                    $src = html_entity_decode((string) $at['src'][0], ENT_QUOTES | ENT_HTML5);
+                    $src = (string) $at['src'][3];
                     $h = self::file_hash($src, 'js');
-                    $list[] = ['script', $src, $h];
-                    if ($bad === null && strlen($h) !== 64) {
-                        $bad = 'script ' . $src . ' (' . $h . ')';
+                    $scripts[] = ['script', $src, $h];
+                    if (strlen($h) !== 64) {
+                        $bad_script = $bad_script ?? 'script ' . $src . ' (' . $h . ')';
                     }
                 } else {
-                    $list[] = ['script', hash('sha256', $x[2])];
+                    $scripts[] = ['script', hash('sha256', (string) $body)];
                 }
-            }
-        }
-        if (preg_match_all('#<link\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>#i', $visible, $mm)) {
-            foreach ($mm[0] as $tag) {
-                $at = self::attributes(substr($tag, 5, -1));
-                $rel = $at['rel'][0] ?? '';
-                if (!preg_match('#(^|\s)stylesheet(\s|$)#i', $rel)
-                    && !(preg_match('#(^|\s)preload(\s|$)#i', $rel) && strtolower(trim($at['as'][0] ?? '')) === 'style')) {
+            } elseif ($t['n'] === 'link' && $t['r']) {
+                $rel = $at['rel'][3] ?? '';
+                if (!self::has_token($rel, 'stylesheet') && !(self::has_token($rel, 'preload') && strtolower(trim($at['as'][3] ?? '')) === 'style')) {
                     continue;
                 }
-                $href = html_entity_decode((string) ($at['href'][0] ?? ''), ENT_QUOTES | ENT_HTML5);
+                $href = (string) ($at['href'][3] ?? '');
                 $h = self::file_hash($href);
-                $list[] = [$href, $h];
-                if ($bad === null && strlen($h) !== 64) {
-                    $bad = $href . ' (' . $h . ')';
+                $links[] = [$href, $h];
+                if (strlen($h) !== 64) {
+                    $bad_link = $bad_link ?? $href . ' (' . $h . ')';
                 }
             }
         }
-        return [$list, $bad];
+        return [array_merge($scripts, $links), $bad_import ?? $bad_script ?? $bad_link];
     }
 
     /**
@@ -628,14 +1054,36 @@ final class OpenSpeed {
      *    keeps the URL and the ?ver= still changes the signature);
      *  - the whole page: every tag with every attribute (style included) and the text, in order. Anything that could
      *    move what appears on the first screen (a taller block, a longer text) changes the signature. Left out: only
-     *    the body of <script> tags (the delayed ones do not run before the interaction; the others carry nonces that
-     *    change by themselves; their files are covered above) and comments. The generator's parameter is removed.
+     *    the body of the real <script> tags (the delayed ones do not run before the interaction; the others carry
+     *    nonces that change by themselves; their files are covered above) and the real comments, both found by the
+     *    reader (a "<!--" in a script string or an attribute no longer hides anything). The generator's parameter is
+     *    removed.
      */
     private static function critical_signature(array $sheets, array $files, $html) {
         $f = [array_map(static fn($x) => [$x[2], $x[3]], $sheets), $files];
-        $page = preg_replace(['#<script\b([^>]*)>.*?</script>#is', '#<!--.*?-->#s'], ['<script$1></script>', ''], $html);
+        $d = self::read_html($html);
+        if ($d === null) {
+            return bin2hex(random_bytes(16));   // never matches
+        }
+        $cuts = $d['hidden'];
+        foreach ($d['tags'] as $t) {
+            if ($t['n'] === 'script' && !$t['e'] && isset($t['c'])) {
+                $cuts[] = $t['c'];
+            }
+        }
+        usort($cuts, static fn($a, $b) => $a[0] <=> $b[0]);
+        $page = '';
+        $from = 0;
+        foreach ($cuts as [$a, $b]) {
+            if ($a < $from) {
+                continue;
+            }
+            $page .= substr($html, $from, $a - $from);
+            $from = $b;
+        }
+        $page .= substr($html, $from);
         $p = self::CRITICAL_PARAM . '=1';
-        $page = str_replace(['?' . $p, '&#038;' . $p, '&amp;' . $p, '&' . $p], '', (string) $page);
+        $page = str_replace(['?' . $p, '&#038;' . $p, '&amp;' . $p, '&' . $p], '', $page);
         return substr(hash('sha256', wp_json_encode($f) . "\n" . $page), 0, 32);
     }
 
@@ -680,10 +1128,16 @@ final class OpenSpeed {
         $path = self::site_base() === '' ? self::current_path() : null;
         $sheets = $path === null ? null : self::critical_sheets($html);
         if ($sheets === null) {
+            // A page the reader cannot read (or without a real <head>...</head>) still answers the generator, with an
+            // "unverifiable" marker at the end (without it the generator counted a failure and retried forever).
+            if ($path !== null && isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
+                $mk = ['version' => self::CRITICAL_VERSION, 'state' => 'unverifiable', 'path' => $path, 'reason' => 'page could not be read'];
+                return $html . '<!--openspeed-critical ' . base64_encode((string) wp_json_encode($mk, JSON_UNESCAPED_SLASHES)) . '-->';
+            }
             return $html;
         }
         [$files, $bad] = self::page_files($html);
-        $state = empty($o['critical_css']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
+        $state = empty($o['critical_css']) && empty($o['preload_fonts']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
             : ($bad !== null ? 'unverifiable' : 'on'));
         $sig = self::critical_signature($sheets, $files, $html);
         if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
@@ -697,8 +1151,20 @@ final class OpenSpeed {
             // The checked sheets and scripts: the generator refuses the page if the browser uses or loads any other.
             $mk['all'] = array_values(array_map(static fn($x) => $x[0], array_filter($files, static fn($x) => $x[0] !== 'script')));
             $mk['scripts'] = array_values(array_map(static fn($x) => $x[1], array_filter($files, static fn($x) => $x[0] === 'script' && count($x) === 3)));
+            // How many real delayed scripts the page has (the generator checks that none ran during the measurement).
+            $d = self::read_html($html);
+            $mk['delayed'] = count(array_filter($d['tags'], static fn($t) => $t['n'] === 'script' && !$t['x'] && $t['r']
+                && strtolower(trim($t['a']['type'][3] ?? '')) === 'text/openspeed-delayed'));
             $m = '<!--openspeed-critical ' . base64_encode((string) wp_json_encode($mk, JSON_UNESCAPED_SLASHES)) . '-->';
-            return preg_replace('#</head>#i', $m . '</head>', $html, 1) ?? $html;
+            // The marker goes before the real </head>. The copy the generator opens comes without the page's real font
+            // preloads: a font counts as used by the page only when the browser downloaded it to draw the text.
+            $edits = [[self::head_range($d)[1], 0, $m]];
+            foreach ($d['tags'] as $t) {
+                if (self::is_font_preload($t)) {
+                    $edits[] = [$t['i'], $t['f'] - $t['i'], ''];
+                }
+            }
+            return self::apply_edits($html, $edits);
         }
         if ($state !== 'on' || !$sheets) {
             return $html;
@@ -707,6 +1173,10 @@ final class OpenSpeed {
         $j = @is_readable($file) && @filesize($file) < 1048576 ? json_decode((string) @file_get_contents($file), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged -- local file
         if (!is_array($j) || ($j['version'] ?? 0) !== self::CRITICAL_VERSION || ($j['path'] ?? null) !== $path
             || !is_array($j['sheets'] ?? null)) {
+            // A file of another version (after an update): a new generation is requested, as for a changed page.
+            if (is_array($j) && ($j['version'] ?? 0) !== self::CRITICAL_VERSION) {
+                self::request_critical_refresh($path);
+            }
             return $html;
         }
         if (!hash_equals($sig, (string) ($j['signature'] ?? '')) || count($j['sheets']) !== count($sheets)) {
@@ -722,19 +1192,99 @@ final class OpenSpeed {
             }
         }
         // From the end to the start: earlier offsets stay valid.
-        for ($i = count($sheets) - 1; $i >= 0; $i--) {
-            [$pos, $len, , $media] = $sheets[$i];
+        for ($i = empty($o['critical_css']) ? -1 : count($sheets) - 1; $i >= 0; $i--) {
+            [$pos, $len, , $media, $medias, $id0] = $sheets[$i];
             $tag = substr($html, $pos, $len);
             $css = str_ireplace('</style', '<\/style', $j['sheets'][$i]['css']);
-            $id = preg_match('#\sid\s*=\s*["\']([\w-]{1,80})["\']#i', $tag, $mid) ? $mid[1] . '-critical' : 'openspeed-critical-' . $i;
+            $id = preg_match('#^[\w-]{1,80}$#', $id0) ? $id0 . '-critical' : 'openspeed-critical-' . $i;
             // The full sheet stays in the SAME place (the cascade does not change), loading without blocking; <noscript>
-            // for visitors without JavaScript.
-            $async = preg_replace('#\smedia\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)#i', '', $tag);
-            $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', (string) $async, 1);
+            // for visitors without JavaScript. Every media attribute goes, by the reader's offsets (with the space
+            // before it, if any).
+            $async = $tag;
+            foreach (array_reverse($medias) as [$a, $b]) {
+                if ($a > 0 && strpos("\t\n\f\r ", $async[$a - 1]) !== false && $b < strlen($async) && strpos("\t\n\f\r />", $async[$b]) !== false) {
+                    $a--;
+                }
+                $async = substr($async, 0, $a) . substr($async, $b);
+            }
+            $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', $async, 1);
             $new = ($css !== '' ? '<style id="' . esc_attr($id) . '" data-openspeed-critical>' . $css . '</style>' : '') . $async . '<noscript>' . $tag . '</noscript>';
             $html = substr($html, 0, $pos) . $new . substr($html, $pos + $len);
         }
+        // Font preload: last (it changes the offsets at the start of the <head>).
+        if (!empty($o['preload_fonts']) && is_array($j['fonts'] ?? null) && $j['fonts']) {
+            $html = self::preload_fonts($html, $j['fonts']);
+        }
         return $html;
+    }
+
+    /**
+     * Preloads the fonts the generator saw the page use on its first screen (woff2 of this site, at most 2, the ones
+     * covering the largest area), right after the real <meta charset>, so the browser asks for them together with the
+     * CSS and not after the whole <head>. Only a file that exists on disk; the address is the one the CSS uses (the
+     * browser reuses the download). Of the font preloads the page already had (theme, snippet), only an EQUIVALENT
+     * duplicate goes (real <link> of the <head>, same font, no media); a conditional one (with media) stays, and a font
+     * that already has a conditional preload gets no unconditional one. A preload of a font the generator did not see
+     * used stays (two measured screens are not enough to drop a theme's hint).
+     */
+    private static function preload_fonts($html, array $fonts) {
+        $pathq = static function ($u) {   // path + query of an address of this site, or null
+            $p = wp_parse_url(html_entity_decode((string) $u, ENT_QUOTES | ENT_HTML5));
+            if (!is_array($p) || empty($p['path']) || self::site_rel($p) === null) {
+                return null;
+            }
+            return $p['path'] . (isset($p['query']) ? '?' . $p['query'] : '');
+        };
+        $d = self::read_html($html);
+        $hr = self::head_range($d);
+        if ($hr === null) {
+            return $html;
+        }
+        $old = [];   // real font preloads of the <head>: [offset, length, path, conditional]
+        foreach (self::head_links($d, $hr) as $t) {
+            if (!self::is_font_preload($t)) {
+                continue;
+            }
+            $c = $pathq($t['a']['href'][0] ?? '');
+            $m = strtolower(trim($t['a']['media'][3] ?? ''));
+            if ($c !== null) {
+                $old[] = [$t['i'], $t['f'] - $t['i'], $c, $m !== '' && $m !== 'all'];
+            }
+        }
+        $conditional = array_column(array_filter($old, static fn($a) => $a[3]), 2);
+        $ours = [];
+        $links = '';
+        foreach (array_slice($fonts, 0, 2) as $f) {
+            $f = (string) $f;
+            if (strlen($f) > 300 || $f === '' || $f[0] !== '/' || strpos($f, '//') === 0) {
+                continue;
+            }
+            $p = wp_parse_url($f);
+            $rel = is_array($p) && !empty($p['path']) ? self::site_rel($p) : null;
+            if ($rel === null || !preg_match('#\.woff2$#i', $rel) || !@is_file(ABSPATH . $rel) || in_array($f, $conditional, true)) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- local file
+                continue;
+            }
+            $links .= '<link rel="preload" href="' . esc_attr($f) . '" as="font" type="font/woff2" crossorigin data-openspeed-font>';
+            $ours[] = $f;
+        }
+        if ($links === '') {
+            return $html;
+        }
+        $at = $d['tags'][$hr[0]]['f'];
+        for ($k = $hr[0] + 1, $q = count($d['tags']); $k < $q && $d['tags'][$k]['i'] < $hr[1]; $k++) {
+            $t = $d['tags'][$k];
+            if ($t['r'] && !$t['x'] && $t['n'] === 'meta' && isset($t['a']['charset'])) {
+                $at = $t['f'];
+                break;
+            }
+        }
+        $edits = [[$at, 0, $links]];
+        foreach ($old as [$pos, $len, $c, $cond]) {
+            if (!$cond && in_array($c, $ours, true)) {
+                $edits[] = [$pos, $len, ''];
+            }
+        }
+        return self::apply_edits($html, $edits);
     }
 
     /** Summary for the panel: the generator's summary.json and how many pages have a file. */

@@ -4,7 +4,7 @@ Tags: performance, cache, nginx, lazy load, delay javascript
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.2.0
+Stable tag: 1.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -48,6 +48,11 @@ The HTML optimizations do. The page cache panel needs nginx with the provided co
 In one autoloaded option, openspeed_options. Uninstalling the plugin removes it and the request folder.
 
 == Changelog ==
+
+= 1.3.0 =
+* Security: every change to the page now goes through an HTML reader that follows the browser's tokenizer rules. Text that only looked like a tag (a <link> inside a script string or a comment, a <script> or <!-- inside an attribute, a </head> inside a string) was being rewritten, changing the JavaScript visitors got, or hid real stylesheets from the critical CSS checks.
+* Font preload (optional): the web fonts that draw the first screen, measured on the server, preloaded at the start of the <head>; the text no longer jumps when the font arrives.
+* Critical CSS files are rebuilt once after the update (format version 2).
 
 = 1.2.0 =
 * Critical CSS made on the server, outside PHP-FPM (wp-openspeed-critical, a throwaway Chromium container): the first screen's rules inline, full stylesheets non-blocking, and a signature of the page, its stylesheets and early scripts so it is never stale.

@@ -466,6 +466,24 @@ st, c, b = get("/")
 ok("#1a2b3c" in dict(styles(b)).get("t-css-critical", ""), f"and the cached page gets the new critical CSS ({out}; {c}; {summary()})")
 st, _, p = adm.req(PANEL)
 ok(re.search(r"Pages with critical CSS: \d+ of \d+", p) is not None and "critical CSS generation failed" not in p, "panel shows the pages with critical CSS")
+# Font preload (1.3.0): the font of the first screen's text is preloaded; the font of the footer (downloaded, below the
+# fold), of text off screen to the left and of an empty ::before overlay are not.
+dc("sh", "-c", f"mkdir -p {CT}/fonts && for f in f g h i; do printf 'wOF2-test' > {CT}/fonts/$f.woff2; done"
+   f" && printf '@font-face{{font-family:F;src:url(../fonts/f.woff2) format(\"woff2\")}}@font-face{{font-family:G;src:url(../fonts/g.woff2) format(\"woff2\")}}"
+   f"@font-face{{font-family:H;src:url(../fonts/h.woff2) format(\"woff2\")}}@font-face{{font-family:I;src:url(../fonts/i.woff2) format(\"woff2\")}}"
+   f".top{{font-family:F,serif}}.top::before{{content:\"\";font-family:I}}.far{{font-family:G}}body:after{{content:\"off\";position:absolute;left:-3000px;top:0;font-family:H}}' >> {CT}/css/site.css")
+wp("eval", "OpenSpeed::request_full_refresh('test: fonts');")
+st, h, _ = save(critical_css="1", preload_fonts="1")
+ok(msg(h) == "options", "font preload turned on in the panel")
+rc, out = preload("if-requested")
+st, c, b = get("/")
+F = "/wp-content/themes/openspeed-critical-test/fonts/"
+ok(f'<link rel="preload" href="{F}f.woff2" as="font" type="font/woff2" crossorigin data-openspeed-font>' in b
+   and all(f"{F}{x}.woff2\" as=\"font\"" not in b for x in "ghi"), f"only the first screen's font is preloaded ({out}; {re.findall(r'<link[^>]*as=.font.[^>]*>', b)})")
+ok(0 <= b.find("data-openspeed-font") < b.find("data-openspeed-critical>"), "the font preload comes before the critical CSS")
+st, c, b = get("/?openspeed-nocritical=1")
+ok("data-openspeed-font" not in b and marker(b)["version"] == 2 and isinstance(marker(b).get("delayed"), int), "the generator's copy comes without font preloads; marker version 2 with the delayed count")
+save(critical_css="1")
 uid = wp("user", "get", "admin", "--field=ID")
 wp("user", "meta", "update", uid, "locale", "pt_BR")
 ok("CSS crítico" in adm.req(PANEL)[2], "critical CSS card in Portuguese")

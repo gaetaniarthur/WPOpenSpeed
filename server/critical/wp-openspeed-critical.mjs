@@ -20,7 +20,8 @@ import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
 
-const VERSION = 1;
+// 2 (1.3.0): same version as the plugin (CRITICAL_VERSION). A file of another version is rebuilt.
+const VERSION = 2;
 const PARAM = 'openspeed-nocritical=1';
 const DELAYED = 'text/openspeed-delayed';   // type of the scripts the plugin delays until the first interaction
 const MARGIN = 400;                          // px below the first screen that also count
@@ -210,8 +211,103 @@ const browser = await puppeteer.launch({
 // by another sheet, fetched): it gets no critical CSS, like the pages the plugin already marks unverifiable.
 class Unverifiable extends Error {}
 
-async function measure(html, path, selectors, checked) {
-  const matched = new Set(), fonts = new Set();
+// Font preload (1.3.0): the fonts that draw what is VISIBLE on the first screen, with the area each one covers. Text
+// (and the content of ::before/::after, like icon fonts) inside the screen on both axes, after the clipping of its
+// ancestors (overflow, clip, clip-path, contain), visible (checkVisibility: display, visibility, opacity); the family
+// is the first one in the list with an @font-face valid here (@media and @supports that apply, at any level); a generic
+// family (sans-serif...) before it draws with the system font and ends the search; the faces of that family with the
+// same style and a covering weight, and only the subsets (unicode-range) that have a character of the text, give the
+// addresses (src). Runs in the browser; only readable sheets (of this site). Returns [[address, area], ...].
+function firstScreenFonts() {
+  const faces = [];
+  const rules = (rs, base) => {
+    for (const r of rs) {
+      if (r instanceof CSSFontFaceRule) { faces.push([r, base]); continue; }
+      if (r instanceof CSSImportRule) { if (r.styleSheet && (!r.media?.mediaText || matchMedia(r.media.mediaText).matches)) sheet(r.styleSheet); continue; }
+      if (r instanceof CSSMediaRule && !matchMedia(r.media.mediaText).matches) continue;
+      if (r instanceof CSSSupportsRule && !CSS.supports(r.conditionText)) continue;
+      if (r.cssRules) rules(r.cssRules, base);
+    }
+  };
+  const sheet = f => { if (f.disabled || (f.media?.mediaText && !matchMedia(f.media.mediaText).matches)) return;
+    let rs; try { rs = f.cssRules; } catch { return; } rules(rs, f.href || location.href); };
+  for (const f of document.styleSheets) sheet(f);
+  const clean = n => n.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+  const weight = v => ({ normal: 400, bold: 700 })[String(v).trim()] ?? parseInt(v, 10);
+  const list = faces.map(([r, base]) => {
+    const st = r.style, w = String(st.getPropertyValue('font-weight') || '400').trim().split(/\s+/).map(weight);
+    const src = [...String(st.getPropertyValue('src')).matchAll(/url\(\s*["']?([^"')]+)/g)].map(m => { try { return new URL(m[1], base).href; } catch { return ''; } }).filter(Boolean);
+    const ranges = String(st.getPropertyValue('unicode-range') || '').split(',').map(x => x.trim().replace(/^u\+/i, '')).filter(Boolean).map(x => {
+      if (x.includes('-')) { const [a, b] = x.split('-'); return [parseInt(a, 16), parseInt(b, 16)]; }
+      if (x.includes('?')) return [parseInt(x.replace(/\?/g, '0'), 16), parseInt(x.replace(/\?/g, 'F'), 16)];
+      return [parseInt(x, 16), parseInt(x, 16)];
+    });
+    return { ranges, fam: clean(st.getPropertyValue('font-family')), style: (st.getPropertyValue('font-style') || 'normal').trim().split(/\s+/)[0], min: w[0], max: w[1] ?? w[0], src };
+  });
+  const families = new Set(list.map(f => f.fam));
+  const used = new Map();
+  const W = innerWidth, H = innerHeight;
+  const clip = el => {
+    let l = 0, t = 0, r = W, b = H;
+    for (let a = el; a && a !== document.documentElement; a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible' || cs.clip !== 'auto' || cs.clipPath !== 'none' || /paint|strict|content/.test(cs.contain)) {
+        const q = a.getBoundingClientRect(); l = Math.max(l, q.left); t = Math.max(t, q.top); r = Math.min(r, q.right); b = Math.min(b, q.bottom);
+      }
+      if (cs.position === 'fixed') break;
+    }
+    return [l, t, r, b];
+  };
+  const area = (q, [l, t, r, b]) => Math.max(0, Math.min(q.right, r) - Math.max(q.left, l)) * Math.max(0, Math.min(q.bottom, b) - Math.max(q.top, t));
+  const visible = el => el.checkVisibility ? el.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true }) : true;
+  const GENERIC = /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-[a-z-]+|emoji|math|fangsong)$/;
+  const family = cs => { for (const x of cs.fontFamily.split(',').map(clean)) { if (families.has(x)) return x; if (GENERIC.test(x)) return null; } return null; };
+  const count = (cs, a, text) => {
+    if (a < 4) return;
+    const fam = family(cs);
+    if (!fam) return;
+    const style = /italic|oblique/.test(cs.fontStyle) ? 'italic' : 'normal', w = weight(cs.fontWeight), k = `${fam}|${style}|${w}`;
+    const u = used.get(k) || [fam, style, w, 0, new Set()];
+    u[3] += a; for (const ch of text) u[4].add(ch.codePointAt(0));
+    used.set(k, u);
+  };
+  const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+    const el = n.parentElement;
+    if (!n.nodeValue.trim() || !el) continue;
+    const rg = document.createRange(); rg.selectNodeContents(n);
+    const q = rg.getBoundingClientRect();
+    if (!q.width || !q.height || q.top >= H || q.bottom <= 0 || q.left >= W || q.right <= 0 || !visible(el)) continue;
+    count(getComputedStyle(el), area(q, clip(el)), n.nodeValue.replace(/\s+/g, ''));
+  }
+  // ::before/::after with a real glyph (icon fonts): the element's area on the screen, up to the font size squared. An
+  // empty content (overlays, clearfix), only spaces or CSS escapes of control characters ("\a"), the alternative text
+  // after " / ", and a hidden or transparent pseudo-element do not count.
+  for (const el of document.body.querySelectorAll('*')) {
+    const q = el.getBoundingClientRect();
+    if (!q.width || !q.height || q.top >= H || q.bottom <= 0 || q.left >= W || q.right <= 0) continue;
+    for (const ps of ['::before', '::after']) {
+      const cs = getComputedStyle(el, ps);
+      const m = /^(["'])((?:\\.|(?!\1).)*)\1/s.exec(cs.content);
+      const text = m ? m[2].replace(/\\[0-9a-f]{1,6}\s?/gi, h => { const c = parseInt(h.slice(1), 16); return c > 32 && c !== 127 ? String.fromCodePoint(c) : ''; }).replace(/\\(.)/g, '$1').replace(/\s+/g, '') : '';
+      if (!text || cs.display === 'none' || cs.visibility === 'hidden' || !(parseFloat(cs.opacity) > 0) || !visible(el)) continue;
+      count(cs, Math.min(area(q, clip(el)), parseFloat(cs.fontSize) ** 2 || 0), text);
+    }
+  }
+  const out = new Map();
+  for (const [fam, style, w, a, chars] of used.values()) {
+    let c = list.filter(f => f.fam === fam && (f.style === style || (style === 'italic' && f.style === 'oblique')));
+    if (!c.length) c = list.filter(f => f.fam === fam);
+    const covers = c.filter(f => w >= f.min && w <= f.max);
+    const chosen = covers.length ? covers : c.sort((x, y) => Math.abs(x.min - w) - Math.abs(y.min - w)).slice(0, 1).flatMap(f => c.filter(g => g.min === f.min));
+    const hasText = f => !f.ranges.length || [...chars].some(ch => f.ranges.some(([i, j]) => ch >= i && ch <= j));
+    for (const f of chosen) if (hasText(f)) for (const u of f.src) out.set(u, (out.get(u) || 0) + a);
+  }
+  return [...out];
+}
+
+async function measure(html, path, selectors, checked, delayedInHtml) {
+  const matched = new Set(), fonts = new Set(), fontStart = new Map(), firstScreen = new Map();
   // What a script asks for while loading (imported module, import(), inserted script or sheet, fetch, XHR) is not in
   // the HTML and the signature does not cover it. Every request of these kinds must be in the plugin's checked list.
   const CHECKED_TYPES = new Set(['script', 'stylesheet', 'fetch', 'xhr', 'eventsource', 'websocket']);
@@ -279,14 +375,23 @@ async function measure(html, path, selectors, checked) {
       const req = requested.find(u => !checked.has(u));
       if (req) throw new Unverifiable(`file requested while loading and not checked by the plugin: ${req.slice(0, 160)}`);
       // No delayed script may have run during the measurement (it would be the state after the interaction).
+      // How many there are, the plugin counts in the marker (real scripts only; text and <template> do not count).
       const left = await pg.evaluate(t => document.querySelectorAll(`script[type="${t}"]`).length, DELAYED);
-      const inHtml = (html.match(new RegExp(`type=["']${DELAYED.replace('/', '\\/')}["']`, 'g')) || []).length;
-      if (left !== inHtml) throw new Error(`delayed scripts ran during the measurement (${inHtml - left})`);
-      const names = await pg.evaluate(() => performance.getEntriesByType('resource').map(e => e.name).filter(n => /\.(woff2?|ttf|otf|eot)(\?|#|$)/i.test(n)));
-      for (const n of names) fonts.add(new URL(n).pathname);
+      if (left !== delayedInHtml) throw new Error(`delayed scripts ran during the measurement (${delayedInHtml - left})`);
+      for (const [u, a] of await pg.evaluate(firstScreenFonts)) firstScreen.set(u, (firstScreen.get(u) || 0) + a);
+      const names = await pg.evaluate(() => performance.getEntriesByType('resource').map(e => [e.name, e.startTime]).filter(([n]) => /\.(woff2?|ttf|otf|eot)(\?|#|$)/i.test(n)));
+      for (const [n, t] of names) {
+        fonts.add(new URL(n).pathname);
+        if (!fontStart.has(n) || fontStart.get(n) > t) fontStart.set(n, t);
+      }
     } finally { await ctx.close(); }
   }
-  return { matched, fonts };
+  // Fonts to preload: woff2 of this site that draws visible text on the first screen (on either screen) AND that the
+  // browser did download (of a family's faces, only the subsets of the characters used are downloaded); the 2 that
+  // cover the largest area (tie: the one requested first). Path with the query, as the CSS asks for it.
+  const preload = [...fontStart].filter(([n]) => firstScreen.get(n) > 0 && new URL(n).origin === SITE.origin && /\.woff2$/i.test(new URL(n).pathname))
+    .sort((a, b) => firstScreen.get(b[0]) - firstScreen.get(a[0]) || a[1] - b[1]).slice(0, 2).map(([n]) => { const u = new URL(n); return u.pathname + u.search; });
+  return { matched, fonts, preload };
 }
 
 // Marker the plugin adds with ?openspeed-nocritical=1: <!--openspeed-critical BASE64(JSON)-->
@@ -303,7 +408,7 @@ async function processPage(path) {
   if (r.body.length > MAX_HTML) throw new Error('HTML too large');
   const html = r.body.toString('utf8');
   const mk = marker(html);
-  if (!mk || mk.version !== VERSION || typeof mk.state !== 'string') throw new Error('page without the plugin marker (WP OpenSpeed inactive or older than 1.2?)');
+  if (!mk || mk.version !== VERSION || typeof mk.state !== 'string') throw new Error('page without the plugin marker (WP OpenSpeed inactive or not 1.3?)');
   if (mk.state !== 'on') {
     remove(file);
     // A sheet that cannot be checked (CSS served by PHP, third party, with @import): no critical CSS.
@@ -311,10 +416,10 @@ async function processPage(path) {
     else st[mk.state === 'excluded' ? 'excluded' : 'off']++;
     return;
   }
-  if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets)) throw new Error('invalid marker');
+  if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets) || !Number.isInteger(mk.delayed)) throw new Error('invalid marker');
   if (!mk.sheets.length) { remove(file); st.no_sheets++; return; }
   const current = readJson(file);
-  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path) { st.kept++; return; }
+  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts)) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
   const sheets = [];
@@ -334,7 +439,7 @@ async function processPage(path) {
   const checked = new Set([...(Array.isArray(mk.all) ? mk.all : []), ...(Array.isArray(mk.scripts) ? mk.scripts : [])]
     .map(h => { try { return new URL(h, new URL(path, SITE)).href; } catch { return ''; } }));
   let m;
-  try { m = await measure(html, path, selectors, checked); }
+  try { m = await measure(html, path, selectors, checked, mk.delayed); }
   catch (e) {
     if (!(e instanceof Unverifiable)) throw e;
     remove(file); st.unverifiable++; unverifiable.push(`${path}: ${e.message}`);
@@ -343,7 +448,7 @@ async function processPage(path) {
   const out = sheets.map(s => ({ href: s.href, css: criticalOf(s, m.matched, selectors, m.fonts) }));
   const total = out.reduce((n, s) => n + s.css.length, 0);
   if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
-  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out });
+  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out, fonts: m.preload });
   st.built++; st.bytes += total;
 }
 

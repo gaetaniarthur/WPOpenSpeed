@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.3.0
+
+- **Security: an HTML reader instead of regular expressions.** Every change the plugin makes to a page (critical CSS
+  sheets and signature, generator marker, script delay, minified copies, lazy loading, LCP preload, inline
+  backgrounds) now goes through one reader that follows the browser's tokenizer rules: attributes with any quoting,
+  comments (including `<!-->` and `--!>`), raw text (`script` with its escape states, `style`, `textarea`, `title`,
+  `noscript`...), nested `<template>`, and svg/math (with HTML breaking out of them as in the browser), in one pass
+  without backtracking. Before, regular expressions over the raw HTML matched text that only looked like a tag:
+  - a `<link rel=stylesheet>` inside a script string or a comment was taken as a sheet and rewritten (the visitor got
+    different JavaScript) or marked the page unverifiable;
+  - a `<script>` or `<!--` inside an attribute hid the following real sheets and scripts from the checks, and a
+    `"<!--"` / `"-->"` pair across two scripts dropped the code between them from the signature (an edit there kept
+    stale critical CSS);
+  - a `"</head>"` inside a string received the marker and the preloads;
+  - on very large pages the expressions hit the PCRE limit.
+  A page the reader cannot read is served unchanged and reported as unverifiable, never as checked.
+- **Script delay:** `type`, `src` and `data-openspeed-nodelay` come from the parsed attributes (unquoted `src` is
+  delayed; `type=` or `src=` inside another attribute no longer counts; a repeated `src` is renamed too); a script
+  inside `<template>` is left alone.
+- **Font preload (optional, `preload_fonts`):** the generator records the web fonts that draw the visible first
+  screen (both axes, after clipping, visible, the first family of the list with an `@font-face`, only the
+  `unicode-range` subsets of the characters drawn, icon fonts in `::before`/`::after`), at most the 2 that cover the
+  largest area, and the plugin preloads them right after `<meta charset>`. Only files that exist; an equivalent old
+  preload (same font, no `media`) is removed, a conditional one stays. Measured live on a real Elementor site
+  (phone, throttled): layout shift 0.003-0.127 to 0 on all 5 pages; compared to a late hand-written preload, first
+  paint and LCP about 0.05 s faster; compared to no preload at all, about 0.3 s slower (the fonts compete with the
+  CSS), which is the trade.
+- **Generator marker version 2:** the copy the generator opens comes without the page's real font preloads, and with
+  the count of real delayed scripts (it no longer counts text in the HTML). Critical CSS files of version 1 are rebuilt
+  once (the page asks for it).
+- Tests: `tests/html-reader.php` (no WordPress needed) with the cases above.
+
 ## 1.2.0
 
 - **Critical CSS** (`server/bin/wp-openspeed-critical`, `server/critical`): for each page, the CSS rules its first

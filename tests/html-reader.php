@@ -1,0 +1,152 @@
+<?php
+// Unit tests of the HTML reader (1.3.0) and of everything that edits the page through it: critical CSS sheets, page
+// files, signature, generator marker, script delay, lazy loading / LCP preload, inline backgrounds and font preload.
+// No WordPress needed: a few stubs below. Usage: php tests/html-reader.php   (exit 1 when a case fails)
+$root = sys_get_temp_dir() . '/openspeed-reader-' . getmypid();
+@mkdir("$root/t/css", 0777, true);
+@mkdir("$root/t/f", 0777, true);
+file_put_contents("$root/t/css/a.css", '.a{height:4000px}');
+file_put_contents("$root/t/css/b.css", '.b{color:red}');
+file_put_contents("$root/t/f/t.woff2", 'x');
+define('ABSPATH', $root . '/');
+define('OPENSPEED_DATA_DIR', $root . '/data');
+const HOME = 'https://site.test';
+function add_action(...$a) {}
+function add_filter(...$a) {}
+function remove_action(...$a) {}
+function remove_filter(...$a) {}
+function get_option($k, $d = false) { return $d; }
+function wp_parse_url($u, $c = -1) { return parse_url($u, $c); }
+function wp_json_encode($v, $f = 0) { return json_encode($v, $f); }
+function home_url($p = '') { return HOME . $p; }
+function site_url($p = '') { return HOME . $p; }
+function esc_attr($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); }
+function wp_unslash($v) { return $v; }
+function wp_upload_dir() { return ['basedir' => ABSPATH . 'uploads']; }
+require __DIR__ . '/../plugin/wp-openspeed/includes/class-openspeed.php';
+
+$m = fn($name) => (new ReflectionMethod('OpenSpeed', $name))->getClosure();
+$sheets = $m('critical_sheets');
+$files = $m('page_files');
+$sigf = $m('critical_signature');
+$fonts = $m('preload_fonts');
+$read = $m('read_html');
+$delay = $m('delay_scripts');
+$lazy = $m('lazy_and_lcp');
+$critical = $m('critical');
+$sig = function ($html) use ($sheets, $files, $sigf) { return $sigf($sheets($html) ?? [], $files($html)[0], $html); };
+$fails = 0;
+$ok = function ($cond, $msg) use (&$fails) { echo ($cond ? 'ok   ' : 'FAIL ') . $msg . "\n"; if (!$cond) { $fails++; } };
+$page = fn($head, $body = '') => "<!doctype html><html><head><meta charset=\"utf-8\">$head</head><body>$body</body></html>";
+$A = '<link rel="stylesheet" href="/t/css/a.css">';
+$real = fn($html) => array_map(fn($x) => substr($html, $x[0], $x[1]), $sheets($html) ?? []);
+
+// ---- Signature ----
+$s = $page($A . "<script>const s='<!--'; const h=10; const t='-->';</script>");
+$ok($sig($s) !== $sig(str_replace('h=10', 'h=11', $s)), "'<!--' and '-->' in script strings: changing the code between them changes the signature");
+$s = $page($A . '<script><!-- var h="4000px"; //--></script>');
+$ok($sig($s) !== $sig(str_replace('4000px', '0010px', $s)), '<script><!-- ... //-->: a same-length edit changes the signature');
+$s = $page($A . '<!-- comment 1 -->', '<p>x</p>');
+$ok($sig($s) === $sig(str_replace('comment 1', 'comment 2', $s)), 'a real comment stays out of the signature');
+$s = $page($A, '<div title="<!--">a</div><p>text</p><!-- -->');
+$ok($sig($s) !== $sig(str_replace('text', 'other', $s)), '"<!--" in an attribute no longer hides the following text');
+
+// ---- Large page (a regular expression hit the PCRE limit) ----
+$json = '<script type="application/json">' . str_repeat('{"a":"<!-- x"},', 80000) . '</script>';
+$g = $page($A . '<link rel="stylesheet" href="https://other.test/x.css">', $json . '<!-- ' . str_repeat('y', 1200000));
+[, $bad] = $files($g);
+$ok(count($sheets($g) ?? []) === 1 && $bad !== null && strpos($bad, 'other.test') !== false, '2.4 MB page with an unclosed comment: sheet read, the third-party one makes it unverifiable');
+
+// ---- What is not a real element ----
+$c = $page('<meta name="description" content="Example with <script> in it">' . $A . '<link rel="stylesheet" href="https://other.test/t.css"><meta content="<link rel=stylesheet href=/t/css/b.css>">');
+$ok($real($c) === [$A], '<script> and <link> inside attributes: only the real sheet, at the right offset');
+$ok(strpos((string) $files($c)[1], 'other.test/t.css') !== false, '<script> in an earlier attribute: the third-party sheet is still seen');
+$c = $page('<script>var a="<!--";</script><style>@import url(/t/css/b.css);</style><script src="https://other.test/x.js"></script><script>var b="-->";</script>' . $A);
+$ok($files($c)[1] === '<style> with @import', '"<!--" and "-->" in different scripts: the @import and the script between them are seen');
+$c = $page('<script>var x = "</head>";</script>' . $A);
+$ok($real($c) === [$A], '"</head>" in a script string: the head runs to the real </head>');
+$c = $page('<template><template>in</template><link rel="stylesheet" href="/t/css/b.css"></template>' . $A);
+$ok($real($c) === [$A], 'nested <template>: the <link> of the outer one stays out of the page');
+$c = $page('<!-->' . $A . '<!-- end -->');
+$ok($real($c) === [$A], '"<!-->" closes the comment');
+$c = $page('<!-- a --!>' . $A);
+$ok($real($c) === [$A], '"--!>" closes the comment');
+$c = $page('<script><!-- var a="<script>"; var b=\'</script><link rel="stylesheet" href="/t/css/b.css">\'; //--></script>' . $A);
+$ok($real($c) === [$A], 'double escaped script: the </script> in the string does not close it');
+$c = $page('<noscript><link rel="stylesheet" href="/t/css/b.css"></noscript>' . $A . '<textarea><link rel="stylesheet" href="/t/css/b.css"></textarea>');
+$ok($real($c) === [$A], '<noscript> and <textarea>: content is not an element');
+$c = $page('<title>é ç 🚀 <link rel="stylesheet" href="/t/css/b.css"></title>' . $A);
+$ok($real($c) === [$A], 'UTF-8 and <title>: byte offsets right');
+$c = $page($A, '<svg></p><link rel="stylesheet" href="https://other.test/evil.css"></svg>');
+$ok(strpos((string) $files($c)[1], 'other.test/evil.css') !== false, '</p> inside svg: the following <link> is real HTML (unverifiable)');
+$c = $page($A, '<svg><style>@import url(/t/css/b.css);</style></svg>');
+$ok($files($c)[1] === '<style> with @import', 'svg <style> with @import: unverifiable');
+
+// ---- Generator marker ----
+$_GET['openspeed-nocritical'] = '1';
+$_SERVER['REQUEST_URI'] = '/';
+$c = $page($A . '<link rel="preload" href="/t/f/t.woff2" as="font" crossorigin><script>var s=\'<link rel="preload" href="/t/f/u.woff2" as="font">\';var x="</head>";</script>',
+    '<script type="text/openspeed-delayed">a()</script><template><script type="text/openspeed-delayed">b()</script></template>');
+$o = $critical($c, ['critical_css' => 1]);
+preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)--></head><body>#', $o, $mk);
+$j = json_decode(base64_decode($mk[1] ?? ''), true);
+$ok(strpos($o, 'href="/t/f/t.woff2"') === false && strpos($o, 'u.woff2" as="font">\';var x="</head>";') !== false && ($j['delayed'] ?? null) === 1 && ($j['version'] ?? 0) === 2,
+    'marker: before the real </head>, without the real font preload, strings intact, 1 real delayed script');
+$o = $critical('<!doctype html><html><head><script>var x="</head>";</script>' . $A . '<body>x</body></html>', ['critical_css' => 1]);
+$ok(preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->$#', $o, $mk) && json_decode(base64_decode($mk[1]), true)['state'] === 'unverifiable', 'no real </head>: "unverifiable" marker at the end');
+unset($_GET['openspeed-nocritical']);
+
+// ---- Font preload ----
+$F = ['/t/f/t.woff2'];
+$c = $page('<script>const t=\'<link rel="preload" href="/t/f/t.woff2" as="font" crossorigin>\';</script><!-- <link rel="preload" href="/t/f/t.woff2" as="font" crossorigin> --><link rel="preload" href="/t/f/t.woff2" as="font" crossorigin>');
+$o = $fonts($c, $F);
+$ok(substr_count($o, 'href="/t/f/t.woff2" as="font" crossorigin>') === 2 && strpos($o, '<meta charset="utf-8"><link rel="preload" href="/t/f/t.woff2" as="font" type="font/woff2" crossorigin data-openspeed-font>') !== false,
+    'fonts: script string and comment intact, only the real duplicate goes, the new one right after <meta charset>');
+$c = $page('<meta name="x" content="<script>"><link rel="preload" href="/t/f/t.woff2" as="font" media="(min-width:1600px)">');
+$ok($fonts($c, $F) === $c, 'fonts: a conditional preload stays and gets no unconditional one');
+$c = $page('<meta charset="utf-8"><link rel="preload" href="/t/f/t.woff2" as="font" crossorigin>');
+$o = $fonts(str_replace('<meta charset="utf-8"><meta charset="utf-8">', '<meta charset="utf-8">', $c), $F);
+$ok(substr_count($o, 'data-openspeed-font') === 1 && substr_count($o, 't.woff2') === 1, 'fonts: duplicate right after <meta charset> replaced, not doubled');
+
+// ---- Script delay ----
+$c = $page('<meta name="x" content="Example with <script> and <!-- in it"><script data-openspeed-nodelay>var a="</body>";</script>',
+    '<template><script src="/t/app.js"></script></template><script src=/a.js></script><script data-info="foo type=text/javascript" type="application/ld+json">{"a":1}</script>'
+    . '<script data-x="foo src=/b.js">var c=1;</script><script type=" text/javascript ">var d=1;</script><script src="/c.js" src="/d.js"></script><p>x</p>');
+$o = $delay($c);
+$ok(strpos($o, '<meta name="x" content="Example with <script> and <!-- in it"><script data-openspeed-nodelay>var a="</body>";</script>') !== false, 'delay: <script> in an attribute and "</body>" in a string intact');
+$ok(strpos($o, '<template><script src="/t/app.js"></script></template>') !== false, 'delay: a script inside <template> stays');
+$ok(strpos($o, '<script type="text/openspeed-delayed" data-openspeed-src=/a.js></script>') !== false, 'delay: unquoted src delayed too');
+$ok(strpos($o, '<script data-info="foo type=text/javascript" type="application/ld+json">{"a":1}</script>') !== false, 'delay: "type=" inside another attribute does not count (JSON-LD stays)');
+$ok(strpos($o, '<script type="text/openspeed-delayed" data-x="foo src=/b.js">var c=1;</script>') !== false, 'delay: "src=" inside another attribute intact');
+$ok(strpos($o, '<script type="text/openspeed-delayed" >var d=1;</script>') !== false, 'delay: type with spaces: one type only');
+$ok(strpos($o, '<script type="text/openspeed-delayed" data-openspeed-src="/c.js" data-openspeed-src="/d.js"></script>') !== false, 'delay: both src renamed (the second would start to count)');
+$ok((bool) preg_match('#<p>x</p><script data-openspeed-nodelay>\(function\(\)\{var E=.*</script></body></html>$#s', $o), 'delay: loader before the real </body>');
+
+// ---- Lazy loading, LCP preload, backgrounds ----
+$c = $page('<script>var x="</head>";</script>', '<script>var s=\'<img src="/s.jpg"><iframe src="/f"></iframe><div style="background-image:url(/b.jpg)"></div>\';var t="</body>";</script>'
+    . '<!-- <picture><img fetchpriority="high" src="/c.jpg"></picture> --><div title="<img src=/t.jpg>">x</div>'
+    . '<picture><source media="(max-width:767px)" srcset="/m.jpg 1x, /m2.jpg 2x"><img loading="eager" src="/p.jpg"></picture>'
+    . '<img src="/2.jpg"><img src="/3.jpg"><iframe src="/v"></iframe>'
+    . '<div style="background-image:url(/b1.jpg)">1</div><div style="background-image:url(/b2.jpg)">2</div><section class="s" style="color:red;background-image:url(/b3.jpg);">3</section>');
+$o = $lazy($c);
+$ok(strpos($o, 'var s=\'<img src="/s.jpg"><iframe src="/f"></iframe><div style="background-image:url(/b.jpg)"></div>\';var t="</body>";') !== false
+    && strpos($o, '<!-- <picture><img fetchpriority="high" src="/c.jpg"></picture> -->') !== false && strpos($o, '<div title="<img src=/t.jpg>">') !== false,
+    'lazy/LCP: <img>, <iframe>, background and <picture> in a string, comment or attribute intact');
+$ok(strpos($o, 'var x="</head>";</script><link rel="preload" as="image" href="/m.jpg" media="(max-width:767px)" fetchpriority="high"><link rel="preload" as="image" href="/p.jpg" media="not all and (max-width:767px)" fetchpriority="high"></head>') !== false,
+    'LCP: preload of the real <picture>, before the real </head>');
+$ok(strpos($o, '<img loading="lazy" decoding="async" src="/3.jpg">') !== false && strpos($o, '<img src="/2.jpg">') !== false && strpos($o, '<iframe loading="lazy" src="/v">') !== false,
+    'lazy: only real <img> counted (the 3rd gets lazy), real iframe lazy');
+$ok(strpos($o, '<section class="s" data-openspeed-bg="/b3.jpg" style="color:red;">3</section>') !== false && (bool) preg_match('#</section><script data-openspeed-nodelay>\(function\(\)\{var e=.*</script></body></html>$#s', $o),
+    'backgrounds: the 3rd real block deferred; loader before the real </body>');
+
+$t = microtime(true);
+$read($g . ' ');
+$ok((microtime(true) - $t) < 1.5, sprintf('%.1f MB page read in %d ms', strlen($g) / 1048576, (microtime(true) - $t) * 1000));
+
+array_map('unlink', glob("$root/t/*/*"));
+@rmdir("$root/t/css");
+@rmdir("$root/t/f");
+@rmdir("$root/t");
+@rmdir($root);
+echo "failures: $fails\n";
+exit($fails ? 1 : 0);

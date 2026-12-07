@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP OpenSpeed
  * Description:       Front-end performance with no public endpoints: delays JavaScript until the first visitor interaction, native lazy loading, LCP image priority, CSS and JS minified on the server, critical CSS measured on the server, and a control panel for an nginx fastcgi page cache (purge, refresh on save, full preload).
- * Version:           1.2.0
+ * Version:           1.3.0
  * Requires at least: 6.5
  * Requires PHP:      8.1
  * Author:            WP OpenSpeed contributors
@@ -27,7 +27,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('OPENSPEED_VERSION', '1.2.0');
+define('OPENSPEED_VERSION', '1.3.0');
 define('OPENSPEED_FILE', __FILE__);
 
 require_once __DIR__ . '/includes/class-openspeed.php';
