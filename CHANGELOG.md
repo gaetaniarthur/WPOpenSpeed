@@ -6,9 +6,10 @@
   file on disk (`getimagesize`, header only), so the browser reserves the box before the image arrives (CLS). With one
   of the two in the tag, the other comes from the file's ratio. Only files of this site (same host and port, no `..`),
   jpg/png/gif/webp/avif. Left alone: a value that is not a whole number (`100%`, `auto`), data:, external and SVG
-  sources, JavaScript lazy loading (`data-src`, `data-srcset`, `data-lazy-src`), an `<img>` in a `<picture>` with
-  `<source media>` (art direction) and anything that is not a real element. Check that the theme sets
-  `height: auto` on images (most do), or a resized image would keep the file's height.
+  sources, JavaScript lazy loading (`data-src`, `data-srcset`, `data-lazy-src`, `data-original`), an `<img>` in a
+  `<picture>` with `<source media>` (art direction), a tag without sizes whose `srcset` is wider than the `src` file
+  and anything that is not a real element. A JPEG rotated by EXIF gets its width and height swapped, as displayed.
+  Check that the theme sets `height: auto` on images (most do), or a resized image would keep the file's height.
 
 ## 1.3.0
 

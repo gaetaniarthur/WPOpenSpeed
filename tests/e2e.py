@@ -240,7 +240,7 @@ DIM_BODY = ('<img class="skip-lazy" src="/wp-content/uploads/openspeed-dim/w.png
             '<img src="https://elsewhere.example/w.png" alt="x"><img width="10" height="10" src="/wp-content/uploads/openspeed-dim/w.png" alt="k">')
 wp("post", "create", "--post_type=page", "--post_status=publish", "--post_title=Dimensions", "--post_name=dimensions-test", f"--post_content={DIM_BODY}")
 st, c, b = get("/dimensions-test/?x=1")
-ok(st == 200 and 'width="640"' not in b and 'height="160"' not in b, "image dimensions off by default")
+ok(st == 200 and 'width="640"' not in b and 'height="180"' not in b, "image dimensions off by default")
 st, h, _ = save(image_dimensions="1")
 st, c, b = get("/dimensions-test/?x=2")
 def tag(alt):

@@ -170,6 +170,19 @@ $ok($dim($c) === $c, 'dimensions: left alone: both present, not a whole number, 
 $o = $dim($page('', '<picture><source type="image/webp" srcset="/t/i/a.webp"><img src="/t/i/a.png"></picture><picture><source media="(min-width:1px)" srcset="/t/i/a.png"><img src="/t/i/a.png"></picture><img src="/t/i/g.gif">'));
 $ok(strpos($o, '<source type="image/webp" srcset="/t/i/a.webp"><img width="800" height="600" src="/t/i/a.png"></picture><picture><source media="(min-width:1px)" srcset="/t/i/a.png"><img src="/t/i/a.png"></picture><img width="64" height="32" src="/t/i/g.gif">') !== false,
     'dimensions: a <picture> with type only gets them; with <source media> not; after </picture> they apply again');
+// A real 8x6 JPEG (gd) with an Exif APP1 (IFD0 Orientation) right after SOI.
+$jpg = function ($ori) { $j = base64_decode('/9j/4AAQSkZJRgABAQEAYABgAAD//gA7Q1JFQVRPUjogZ2QtanBlZyB2MS4wICh1c2luZyBJSkcgSlBFRyB2NjIpLCBxdWFsaXR5ID0gNTAK/9sAQwAQCwwODAoQDg0OEhEQExgoGhgWFhgxIyUdKDozPTw5Mzg3QEhcTkBEV0U3OFBtUVdfYmdoZz5NcXlwZHhcZWdj/9sAQwEREhIYFRgvGhovY0I4QmNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2Nj/8AAEQgABgAIAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/aAAwDAQACEQMRAD8A8/ooooA//9k='); $tiff = 'MM' . "\x00\x2a" . pack('N', 8) . pack('n', 1) . pack('nnN', 0x0112, 3, 1) . pack('n', $ori) . "\x00\x00" . pack('N', 0);
+    $app1 = 'Exif' . "\x00\x00" . $tiff; return substr($j, 0, 2) . "\xFF\xE1" . pack('n', strlen($app1) + 2) . $app1 . substr($j, 2); };
+file_put_contents("$root/t/i/p.png", $png(300, 200));
+file_put_contents("$root/t/i/r6.jpg", $jpg(6));
+file_put_contents("$root/t/i/r1.jpg", $jpg(1));
+$o = $dim($page('', '<img src="/t/i/p.png" srcset="/t/i/a.png 800w, /t/i/p.png 300w" sizes="100vw"><img src="/t/i/a.png" srcset="/t/i/p.png 300w,/t/i/a.png 800w"><img width="150" src="/t/i/p.png" srcset="/t/i/a.png 800w">'
+    . '<img src="/t/i/blank.gif" data-original="/t/i/a.png"><img src="/t/i/r1.jpg"><img src="/t/i/r6.jpg">'));
+$ok(strpos($o, '<img src="/t/i/p.png" srcset=') !== false && strpos($o, '<img width="800" height="600" src="/t/i/a.png" srcset=') !== false
+    && strpos($o, '<img height="100" width="150" src="/t/i/p.png"') !== false && strpos($o, '<img src="/t/i/blank.gif" data-original=') !== false
+    && strpos($o, '<img width="8" height="6" src="/t/i/r1.jpg">') !== false, 'dimensions: a srcset wider than the src gets none (with one size in the tag, the other is added); data-original left alone; unrotated JPEG');
+$ok(!function_exists('exif_read_data') ? (print("     (no exif extension: the rotated JPEG case does not run here)\n")) || true : strpos($o, '<img width="6" height="8" src="/t/i/r6.jpg">') !== false,
+    'dimensions: a JPEG with EXIF Orientation 6 gets width and height swapped (as displayed)');
 $o = $lazy($dim($page('', '<img src="/t/i/a.png" loading="lazy"><img src="/t/i/g.gif"><img src="/t/i/a.png">')));
 $ok(strpos($o, '<img fetchpriority="high" width="800" height="600" src="/t/i/a.png">') !== false && strpos($o, '<img width="64" height="32" src="/t/i/g.gif">') !== false
     && strpos($o, '<img loading="lazy" decoding="async" width="800" height="600" src="/t/i/a.png">') !== false, 'dimensions: together with lazy loading and the first image priority');

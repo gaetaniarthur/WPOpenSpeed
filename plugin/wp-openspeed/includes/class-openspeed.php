@@ -722,8 +722,8 @@ final class OpenSpeed {
      * host and port, no ".."), jpg/png/gif/webp/avif. With one of the two in the tag (a whole number), the other comes
      * from the file's ratio. Left alone: both present, a value that is not a whole number ("100%", "auto"), data:,
      * external or SVG sources, JavaScript lazy loading (data-src, data-srcset, data-lazy-src: src is a placeholder), an
-     * <img> of a <picture> with <source media> (art direction: the ratio changes with the screen) and anything that is
-     * not a real element (script string, comment, attribute, <template>, svg).
+     * <img> of a <picture> with <source media> (art direction: the ratio changes with the screen), no size in the tag
+     * with a srcset wider than the src file, old lazy loading (data-original) and anything that is not a real element (script string, comment, attribute, <template>, svg).
      */
     private static function image_dimensions($html) {
         $d = self::read_html($html);
@@ -756,7 +756,7 @@ final class OpenSpeed {
             }
             $hasW = isset($t['a']['width']);
             $hasH = isset($t['a']['height']);
-            if (($hasW && $hasH) || isset($t['a']['data-src']) || isset($t['a']['data-srcset']) || isset($t['a']['data-lazy-src'])) {
+            if (($hasW && $hasH) || isset($t['a']['data-src']) || isset($t['a']['data-srcset']) || isset($t['a']['data-lazy-src']) || isset($t['a']['data-original'])) {
                 continue;
             }
             $size = self::image_size($t['a']['src'][3] ?? '');
@@ -771,6 +771,11 @@ final class OpenSpeed {
                 }
                 $add = $hasW ? ' height="' . max(1, (int) round($v * $h / $w)) . '"' : ' width="' . max(1, (int) round($v * $w / $h)) . '"';
             } else {
+                // A srcset wider than the src file (a smaller fallback src): its width would shrink the image in a
+                // theme with only max-width: 100%. Left alone.
+                if (preg_match_all('#(?:^|,)\s*\S+\s+([0-9]{1,6})w\s*(?=,|$)#', $t['a']['srcset'][3] ?? '', $mw) && max(array_map('intval', $mw[1])) > $w) {
+                    continue;
+                }
                 $add = ' width="' . $w . '" height="' . $h . '"';
             }
             $edits[] = [$t['i'] + 4, 0, $add];
@@ -800,6 +805,13 @@ final class OpenSpeed {
         $i = @getimagesize(ABSPATH . $rel); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a missing or broken file just leaves the tag alone
         if (!is_array($i) || (int) $i[0] < 1 || (int) $i[1] < 1) {
             return null;
+        }
+        // A JPEG rotated by EXIF (Orientation 5 to 8) shows on its side: width and height swapped.
+        if ($i[2] === IMAGETYPE_JPEG && function_exists('exif_read_data')) {
+            $e = @exif_read_data(ABSPATH . $rel, 'IFD0'); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- broken EXIF just keeps the file size
+            if (is_array($e) && in_array((int) ($e['Orientation'] ?? 1), [5, 6, 7, 8], true)) {
+                return $memo[$src] = [(int) $i[1], (int) $i[0]];
+            }
         }
         return $memo[$src] = [(int) $i[0], (int) $i[1]];
     }
