@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Link prefetch** (optional, off by default): a small script (not delayed, before the real `</body>`) prefetches
+  the page of a link of this site when the mouse rests on it for 65 ms or on touch, once per address and at most 20
+  per page. Left out: other sites, a query, an anchor of the same page, download, another tab, admin/login/logout,
+  feed, files, cart/checkout/account and `data-openspeed-noprefetch`; nothing with data saver or 2G.
+- **Preconnect** (optional, off by default, needs critical CSS generation): the generator records the third-party
+  origins the page requests before any interaction, and whether they serve fonts; once the page signature matches, up
+  to 4 get a `<link rel="preconnect">` right after `<meta charset>` (`crossorigin` for font origins). Origins the page
+  already preconnects to, this site and invalid addresses are skipped.
 - **Only the used CSS** (optional, off by default, needs critical CSS generation and the new `/openspeed-used/`
   location of `wp-openspeed-server.conf`): when the option is on, the generator also writes, for each deferred sheet,
   a copy with only the rules the page uses: a selector that matches some element of the whole page (states such as

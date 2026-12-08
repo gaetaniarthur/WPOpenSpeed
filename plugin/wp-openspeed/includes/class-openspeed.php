@@ -36,7 +36,7 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
-                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0, 'measured_backgrounds' => 0, 'used_css' => 0,
+                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0, 'measured_backgrounds' => 0, 'used_css' => 0, 'preload_links' => 0, 'preconnect' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
                 'minify_exclusions' => [], 'critical_exclusions' => [], 'used_css_keep' => self::USED_KEEP,
             ], is_array($saved) ? $saved : []);
@@ -135,8 +135,13 @@ final class OpenSpeed {
             }
             // Last: the critical CSS applies to the final sheet addresses (copies included) and must know which
             // scripts run before the interaction (the ones not delayed enter the signature). Touches only <link>/<style>.
-            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || (!empty($o['measured_backgrounds']) && !empty($o['lazyload'])) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
+            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || (!empty($o['measured_backgrounds']) && !empty($o['lazyload'])) || !empty($o['preconnect']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
                 $html = self::critical($html, $o);
+            }
+            // Link preload: after the critical CSS (the script is in neither the signature nor the marker) and outside
+            // the script delay.
+            if (is_string($html) && !empty($o['preload_links'])) {
+                $html = self::preload_links($html);
             }
         } catch (\Throwable $e) {
             error_log('wp-openspeed: optimization aborted: ' . $e->getMessage()); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -1327,7 +1332,7 @@ final class OpenSpeed {
             return $html;
         }
         [$files, $bad] = self::page_files($html);
-        $state = empty($o['critical_css']) && empty($o['preload_fonts']) && (empty($o['measured_backgrounds']) || empty($o['lazyload'])) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
+        $state = empty($o['critical_css']) && empty($o['preload_fonts']) && (empty($o['measured_backgrounds']) || empty($o['lazyload'])) && empty($o['preconnect']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
             : ($bad !== null ? 'unverifiable' : 'on'));
         $sig = self::critical_signature($sheets, $files, $html);
         if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
@@ -1340,6 +1345,10 @@ final class OpenSpeed {
                 $mk['used'] = true;
                 // Selector parts that always stay (plain text, at most 50 of at most 100 characters).
                 $mk['keep'] = array_values(array_slice(array_filter(self::list_option('used_css_keep'), static fn($x) => is_string($x) && $x !== '' && strlen($x) <= 100), 0, 50));
+            }
+            // Preconnect: the generator records the third-party origins only when the option is on.
+            if (!empty($o['preconnect'])) {
+                $mk['preconnect'] = true;
             }
             if ($bad !== null) {
                 $mk['reason'] = 'file that cannot be checked: ' . substr($bad, 0, 200);
@@ -1421,8 +1430,79 @@ final class OpenSpeed {
         if (!empty($o['preload_fonts']) && is_array($j['fonts'] ?? null) && $j['fonts']) {
             $html = self::preload_fonts($html, $j['fonts']);
         }
+        // Preconnect to the third-party origins the generator saw the page request before any interaction.
+        if (!empty($o['preconnect']) && is_array($j['origins'] ?? null) && $j['origins']) {
+            $html = self::preconnect($html, $j['origins']);
+        }
         return $html;
     }
+
+    /**
+     * Up to 4 <link rel="preconnect"> right after the real <meta charset>, for the third-party origins the generator saw
+     * the page request before any interaction (most requested first; "crossorigin" when the origin serves fonts). Only a
+     * valid http(s) origin of another site; an origin the page already preconnects to is skipped.
+     */
+    private static function preconnect($html, array $origins) {
+        $d = self::read_html($html);
+        $hr = self::head_range($d);
+        if ($hr === null) {
+            return $html;
+        }
+        $have = [];
+        foreach (self::head_links($d, $hr) as $t) {
+            if (self::has_token($t['a']['rel'][3] ?? '', 'preconnect')) {
+                $have[strtolower(rtrim((string) ($t['a']['href'][3] ?? ''), '/'))] = true;
+            }
+        }
+        $own = strtolower((string) wp_parse_url(home_url(), PHP_URL_SCHEME) . '://' . wp_parse_url(home_url(), PHP_URL_HOST) . (wp_parse_url(home_url(), PHP_URL_PORT) ? ':' . wp_parse_url(home_url(), PHP_URL_PORT) : ''));
+        $links = '';
+        $n = 0;
+        foreach ($origins as $x) {
+            $o = is_array($x) ? ($x[0] ?? null) : null;
+            if (!is_string($o) || !preg_match('#^https?://[a-z0-9.-]{1,253}(?::[0-9]{1,5})?$#', $o) || $o === $own || isset($have[$o])) {
+                continue;
+            }
+            $links .= '<link rel="preconnect" href="' . esc_attr($o) . '"' . (!empty($x[1]) ? ' crossorigin' : '') . ' data-openspeed-preconnect>';
+            $have[$o] = true;
+            if (++$n >= 4) {
+                break;
+            }
+        }
+        if ($links === '') {
+            return $html;
+        }
+        $at = $d['tags'][$hr[0]]['f'];
+        for ($k = $hr[0] + 1, $q = count($d['tags']); $k < $q && $d['tags'][$k]['i'] < $hr[1]; $k++) {
+            $t = $d['tags'][$k];
+            if ($t['r'] && !$t['x'] && $t['n'] === 'meta' && isset($t['a']['charset'])) {
+                $at = $t['f'];
+                break;
+            }
+        }
+        return substr($html, 0, $at) . $links . substr($html, $at);
+    }
+
+    /**
+     * Prefetches the page of a link of this site when the visitor rests the mouse on it (65 ms) or touches it
+     * (<link rel=prefetch>, once per address, at most 20 per page). Left out: other sites, a query, an anchor of the same
+     * page, download, another tab, admin/login/logout, feed, files, cart/checkout/account and data-openspeed-noprefetch.
+     * Nothing with data saver or 2G. Before the real </body>; without one, nothing changes.
+     */
+    private static function preload_links($html) {
+        $d = self::read_html($html);
+        $end = null;
+        foreach ($d['tags'] as $t) {
+            if ($t['n'] === 'body' && $t['x'] && $t['r']) {
+                $end = $t['i'];
+                break;
+            }
+        }
+        if ($end === null || strpos($html, 'data-openspeed-prefetch') !== false) {
+            return $html;
+        }
+        return substr($html, 0, $end) . self::PREFETCH_SCRIPT . substr($html, $end);
+    }
+    const PREFETCH_SCRIPT = '<script data-openspeed-nodelay data-openspeed-prefetch>(function(){var c=navigator.connection;if(c&&(c.saveData||/2g/.test(c.effectiveType||"")))return;var f={},n=0,o=location.origin,t;function ok(a){if(!a||!a.href||a.origin!==o||a.search||a.hasAttribute("download")||a.hasAttribute("data-openspeed-noprefetch")||(a.target&&a.target!=="_self"))return!1;var u=a.href.split("#")[0];if(u===location.href.split("#")[0]||/\/wp-(?:admin|login)|logout|\/feed\/?$|\.(?:pdf|zip|rar|jpe?g|png|gif|webp|avif|svg|mp4|webm|mp3|xml|txt|docx?|xlsx?)$|carrinho|cart|checkout|finalizar-compra|minha-conta|my-account/i.test(a.pathname))return!1;return u}function go(u){if(f[u]||n>=20)return;f[u]=1;n++;var l=document.createElement("link");l.rel="prefetch";l.href=u;document.head.appendChild(l)}function target(e){return e.target&&e.target.closest?ok(e.target.closest("a")):!1}document.addEventListener("mouseover",function(e){var u=target(e);clearTimeout(t);if(u)t=setTimeout(function(){go(u)},65)},{passive:!0});document.addEventListener("mouseout",function(){clearTimeout(t)},{passive:!0});document.addEventListener("touchstart",function(e){var u=target(e);if(u)go(u)},{passive:!0})})();</script>';
 
     /**
      * Used CSS: swaps the href of the deferred sheet for /openspeed-used/<hash>.css (served by nginx from

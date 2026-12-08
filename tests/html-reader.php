@@ -277,6 +277,38 @@ $ok(strpos($critical($pu, ['critical_css' => 1, 'used_css' => 1]), '<link id="s1
 @unlink($cf);
 @unlink(OPENSPEED_DATA_DIR . "/critical/used/$h1.css");
 
+// ---- Link prefetch and preconnect ----
+$pl = $m('preload_links');
+$c = $page('', '<script>var s="</body>";</script><a href="/x/">x</a>');
+$o = $pl($c);
+$ok(substr_count($o, 'data-openspeed-prefetch') === 1 && preg_match('#data-openspeed-nodelay data-openspeed-prefetch>.*</script></body></html>$#s', $o) && strpos($o, 'var s="</body>";</script><a') !== false
+    && $pl($o) === $o && $pl('<html><body><a href="/x/">x</a>') === '<html><body><a href="/x/">x</a>',
+    'prefetch: script before the real </body> (not the one in a string), once; without a real </body>, no change');
+$pc = $m('preconnect');
+$c = $page('<link rel="preconnect" href="https://have.test">', 'x');
+$o = $pc($c, [['https://fonts.gstatic.com', true], ['https://site.test', false], ['javascript:alert(1)', false], ['https://have.test', false], ['https://a.test', false],
+    ['https://b.test:8443', false], 'x', [5], ['https://c.test', false], ['https://d.test', false]]);
+$ok(strpos($o, '<meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin data-openspeed-preconnect><link rel="preconnect" href="https://a.test" data-openspeed-preconnect>'
+    . '<link rel="preconnect" href="https://b.test:8443" data-openspeed-preconnect><link rel="preconnect" href="https://c.test" data-openspeed-preconnect><link rel="preconnect" href="https://have.test">') !== false
+    && substr_count($o, 'data-openspeed-preconnect') === 4 && strpos($o, 'site.test"') === false && strpos($o, 'javascript') === false,
+    'preconnect: after <meta charset>, at most 4, crossorigin for fonts; not this site, not one already there, not an invalid address');
+$ok($pc($c, []) === $c && $pc('<html><body>x</body></html>', [['https://a.test', false]]) === '<html><body>x</body></html>', 'preconnect: empty list or no real <head>: no change');
+$_SERVER['REQUEST_URI'] = '/pc/';
+$pp = $page($A, '<p>x</p>');
+$cf = $m('critical_file')('/pc/');
+@mkdir(dirname($cf), 0777, true);
+file_put_contents($cf, json_encode(['version' => 2, 'path' => '/pc/', 'signature' => $sig($pp), 'fonts' => [], 'backgrounds' => [],
+    'sheets' => [['href' => '/t/css/a.css', 'css' => '.a{color:red}']], 'origins' => [['https://a.test', false]]]));
+$ok(strpos($critical($pp, ['preconnect' => 1]), 'href="https://a.test" data-openspeed-preconnect') !== false && strpos($critical($pp, ['preconnect' => 1]), 'data-openspeed-critical>') === false
+    && strpos($critical($pp, ['critical_css' => 1]), 'preconnect') === false, 'preconnect only (critical CSS off) uses the file; off, nothing');
+$_GET['openspeed-nocritical'] = '1';
+$mkp = $critical($pp, ['preconnect' => 1]);
+$ok(preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $mkp, $x) && ($j = json_decode(base64_decode($x[1]), true))['state'] === 'on' && ($j['preconnect'] ?? null) === true
+    && preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $critical($pp, ['critical_css' => 1]), $y) && !isset(json_decode(base64_decode($y[1]), true)['preconnect']),
+    'preconnect: the marker asks for the third-party origins only with the option on');
+unset($_GET['openspeed-nocritical']);
+@unlink($cf);
+
 $t = microtime(true);
 $read($g . ' ');
 $ok((microtime(true) - $t) < 1.5, sprintf('%.1f MB page read in %d ms', strlen($g) / 1048576, (microtime(true) - $t) * 1000));

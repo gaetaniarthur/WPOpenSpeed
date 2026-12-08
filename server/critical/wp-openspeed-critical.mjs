@@ -419,7 +419,9 @@ function firstScreenFonts() {
   return [...out];
 }
 
-async function measure(html, path, selectors, checked, delayedInHtml, usedSelectors) {
+async function measure(html, path, selectors, checked, delayedInHtml, usedSelectors, withOrigins) {
+  // Preconnect: third-party origins requested before any interaction (how many times; whether a request was a font).
+  const origins = new Map();
   const used = new Set();
   const matched = new Set(), fonts = new Set(), fontStart = new Map(), firstScreen = new Map(), backgrounds = new Set();
   // What a script asks for while loading (imported module, import(), inserted script or sheet, fetch, XHR) is not in
@@ -445,6 +447,10 @@ async function measure(html, path, selectors, checked, delayedInHtml, usedSelect
           const u = req.url();
           if (u.startsWith('data:')) return req.continue();
           if (CHECKED_TYPES.has(req.resourceType()) && !req.isNavigationRequest()) requested.push(u);
+          if (withOrigins && !req.isNavigationRequest() && /^https?:/i.test(u)) {
+            const o = new URL(u).origin;
+            if (o !== SITE.origin) { const a = origins.get(o) || [0, false]; origins.set(o, [a[0] + 1, a[1] || req.resourceType() === 'font']); }
+          }
           if (!['GET', 'HEAD'].includes(req.method())) return req.abort();
           if (req.isNavigationRequest() && req.frame() === pg.mainFrame()) {
             return new URL(u).origin === SITE.origin ? req.respond({ status: 200, contentType: 'text/html; charset=UTF-8', body: html }) : req.abort();
@@ -514,7 +520,8 @@ async function measure(html, path, selectors, checked, delayedInHtml, usedSelect
   // cover the largest area (tie: the one requested first). Path with the query, as the CSS asks for it.
   const preload = [...fontStart].filter(([n]) => firstScreen.get(n) > 0 && new URL(n).origin === SITE.origin && /\.woff2$/i.test(new URL(n).pathname))
     .sort((a, b) => firstScreen.get(b[0]) - firstScreen.get(a[0]) || a[1] - b[1]).slice(0, 2).map(([n]) => { const u = new URL(n); return u.pathname + u.search; });
-  return { matched, fonts, preload, backgrounds: [...backgrounds].sort(), used };
+  return { matched, fonts, preload, backgrounds: [...backgrounds].sort(), used,
+    origins: [...origins].sort((a, b) => b[1][0] - a[1][0] || (a[0] < b[0] ? -1 : 1)).slice(0, 8).map(([o, [, f]]) => [o, f]) };
 }
 
 // Marker the plugin adds with ?openspeed-nocritical=1: <!--openspeed-critical BASE64(JSON)-->
@@ -551,7 +558,8 @@ async function processPage(path) {
     && JSON.stringify(current?.used_keep ?? null) === JSON.stringify(keepParts)
     && Array.isArray(current.used) && current.used.length === mk.sheets.length
     && current.used.every(h => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h) && existsSync(`${USED_DIR}/${h}.css`))));
-  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk) { st.kept++; return; }
+  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk
+    && (mk.preconnect !== true || Array.isArray(current.origins))) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
   const sheets = [];
@@ -575,7 +583,7 @@ async function processPage(path) {
   const checked = new Set([...(Array.isArray(mk.all) ? mk.all : []), ...(Array.isArray(mk.scripts) ? mk.scripts : [])]
     .map(h => { try { return new URL(h, new URL(path, SITE)).href; } catch { return ''; } }));
   let m;
-  try { m = await measure(html, path, selectors, checked, mk.delayed, usedSelectors); }
+  try { m = await measure(html, path, selectors, checked, mk.delayed, usedSelectors, mk.preconnect === true); }
   catch (e) {
     if (!(e instanceof Unverifiable)) throw e;
     remove(file); st.unverifiable++; unverifiable.push(`${path}: ${e.message}`);
@@ -585,6 +593,8 @@ async function processPage(path) {
   const total = out.reduce((n, s) => n + s.css.length, 0);
   if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
   const extra = {};
+  // Third-party origins for the preconnect (only with the option on).
+  if (mk.preconnect === true) extra.origins = m.origins;
   if (withUsed) {
     // Where to look for classes added by JavaScript: the HTML (inline scripts) and the site's scripts it cites
     // (delayed ones included, which have not run yet: data-openspeed-src).

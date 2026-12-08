@@ -559,6 +559,31 @@ ok(Session().req("/openspeed-used/../pages/x.json")[0] in (400, 403, 404) and Se
 save(critical_css="1")
 st, c, b = get("/?used=off")
 ok("/openspeed-used/" not in b and "data-openspeed-critical>" in b, "used CSS off: the deferred sheet is the full one again")
+# Preconnect and link prefetch: a third-party image and font requested before any interaction.
+PCP = "/var/www/html/wp-content/mu-plugins/openspeed-test-pc.php"
+subprocess.run(["docker", "compose", "exec", "-T", "-u", "0", "cli", "sh", "-c", f"cat > {PCP} && chmod 644 {PCP}"], cwd=LAB, text=True,
+               input="<?php add_action('wp_footer', function () { if (!get_option('openspeed_test_pc')) { return; }"
+                     " echo '<style>@font-face{font-family:Ext;src:url(https://fonts.example.org/f.woff2) format(\"woff2\")}</style><p style=\"font-family:Ext\">ext</p>"
+                     "<img src=\"https://images.example.com/x.png\" width=\"1\" height=\"1\" alt=\"\">'; }, 1);\n")
+wp("option", "update", "openspeed_test_pc", "1")
+wp("eval", "OpenSpeed::request_full_refresh('test: preconnect');")
+st, c, b = get("/?openspeed-nocritical=1")
+ok("preconnect" not in (marker(b) or {}), "preconnect off: the marker does not ask for the origins")
+st, h, _ = save(critical_css="1", preconnect="1", preload_links="1")
+ok(msg(h) == "options", "preconnect and link prefetch turned on in the panel")
+rc, out = preload("if-requested")
+home = next((json.loads(x) for x in tools("sh", "-c", f"for f in {CRIT}/pages/*.json; do cat $f; echo; done").stdout.splitlines() if x.strip() and '"path":"/"' in x), {})
+orig = home.get("origins") or []
+ok(["https://fonts.example.org", True] in orig and ["https://images.example.com", False] in orig, f"generator: third-party origins requested before any interaction, font flag ({orig}; {out[-120:]})")
+st, c, b = get("/?pc=1")
+ok('<link rel="preconnect" href="https://fonts.example.org" crossorigin data-openspeed-preconnect>' in b and '<link rel="preconnect" href="https://images.example.com" data-openspeed-preconnect>' in b
+   and b.find("data-openspeed-preconnect") < b.find("data-openspeed-critical>"), f"page: preconnect at the start of the <head>, crossorigin for the font origin ({re.findall(r'<link rel=.preconnect[^>]*>', b)})")
+ok(b.count("data-openspeed-prefetch") == 1 and re.search(r"data-openspeed-prefetch>.*?</script>\s*</body>", b, re.S) is not None, "page: link prefetch script before </body>, not delayed")
+save(critical_css="1")
+st, c, b = get("/?pc=off")
+ok("data-openspeed-preconnect" not in b and "data-openspeed-prefetch" not in b, "both off: no preconnect, no prefetch script")
+wp("option", "delete", "openspeed_test_pc")
+dc("rm", "-f", PCP, user="0")
 save(critical_css="1")
 uid = wp("user", "get", "admin", "--field=ID")
 wp("user", "meta", "update", uid, "locale", "pt_BR")
