@@ -1406,7 +1406,7 @@ final class OpenSpeed {
             $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', $async, 1);
             // Used CSS: the deferred sheet becomes the version with only the rules the page uses (the <noscript> keeps the
             // full one). Only a file the generator wrote and that exists (name = hash of the content).
-            if (!empty($o['used_css'])) {
+            if (!empty($o['used_css']) && ($j['used_version'] ?? null) === 2) {
                 $async = self::used_sheet($async, $j['used'][$i] ?? null);
             }
             $new = ($css !== '' ? '<style id="' . esc_attr($id) . '" data-openspeed-critical>' . $css . '</style>' : '') . $async . '<noscript>' . $tag . '</noscript>';
@@ -1426,14 +1426,24 @@ final class OpenSpeed {
 
     /**
      * Used CSS: swaps the href of the deferred sheet for /openspeed-used/<hash>.css (served by nginx from
-     * DATA_DIR/critical/used/) when the file exists. Only the first href of the tag (the reader already made sure it is
-     * a real <link>).
+     * DATA_DIR/critical/used/) when the file exists. The href goes by the HTML reader's offsets (the first real href,
+     * the one the browser uses; "href=" text inside another attribute does not count), and a <link> with integrity (SRI)
+     * keeps the full sheet (the original's hash would block the reduced one), as minification does.
      */
     private static function used_sheet($tag, $h) {
         if (!is_string($h) || !preg_match('#^[0-9a-f]{32}$#', $h) || self::site_base() !== '' || !is_file(self::data_dir() . '/critical/used/' . $h . '.css')) {
             return $tag;
         }
-        return (string) preg_replace('#(\shref\s*=\s*)(?:"[^"]*"|\'[^\']*\'|[^\s>]+)#i', '${1}"/openspeed-used/' . $h . '.css"', $tag, 1);
+        $t = self::read_html($tag)['tags'][0] ?? null;
+        if (!$t || $t['n'] !== 'link' || isset($t['a']['integrity'])) {
+            return $tag;
+        }
+        foreach ($t['l'] as [$name, $start, $stop]) {
+            if ($name === 'href') {
+                return substr($tag, 0, $start) . 'href="/openspeed-used/' . $h . '.css"' . substr($tag, $stop);
+            }
+        }
+        return $tag;
     }
 
     /**

@@ -528,6 +528,14 @@ dc("rm", "-f", BGP, user="0")
 # Used CSS: the deferred sheet becomes the reduced copy the generator writes to critical/used/ (served by nginx).
 # A rule for a class a third-party script adds (kept by the default "Always keep": recaptcha) and one nothing uses.
 dc("sh", "-c", f"printf '.grecaptcha-badge{{z-index:1}}\\n.never-used{{color:red}}\\n' >> {CT}/css/site.css")
+dc("sh", "-c", f"""cat >> {CT}/css/site.css <<'EOF'
+button[aria-expanded="true"]{{color:red}}
+x-card::part(label){{color:blue}}
+@keyframes menuOpen{{to{{opacity:1}}}}
+EOF
+cat >> {CT}/functions.php <<'EOF'
+add_action('wp_head', function () {{ echo '<style>body{{--motion:menuOpen;animation:var(--motion) 1s}}</style>'; }});
+EOF""")
 wp("eval", "OpenSpeed::request_full_refresh('test: used css');")
 st, h, _ = save(critical_css="1", used_css="1", used_css_keep="recaptcha")   # save() posts no textarea: the list goes explicitly
 ok(msg(h) == "options", "used CSS turned on in the panel")
@@ -544,6 +552,8 @@ ok(m is not None and "<noscript><link rel='stylesheet' id='t-css' href='http://l
 st, ch, cb = Session().req(m.group(1)) if m else (0, {}, "")
 ok(st == 200 and "text/css" in (ch.get("Content-Type") or ch.get("content-type") or "") and ".far{" in cb and ".top:hover{" in cb and ".tall{" in cb and "unused" not in cb and ".never-used" not in cb and ".grecaptcha-badge{" in cb,
    f"nginx serves the used CSS: used rules (with :hover) and the always-kept recaptcha rule stay; the unused rule and @keyframes go ({st} {cb.replace(chr(10), ' ')[:600]})")
+ok('button[aria-expanded="true"]' in cb and 'x-card::part(label)' in cb and '@keyframes menuOpen' in cb,
+   "used CSS retains interactive attributes, shadow parts and an animation referenced from inline CSS")
 ok(Session().req("/openspeed-used/../pages/x.json")[0] in (400, 403, 404) and Session().req("/openspeed-used/x.css")[0] == 404
    and Session().req("/openspeed-used/" + (used[0] if used else "0" * 32) + ".json")[0] == 404, "nginx: only <32 hex>.css under /openspeed-used/")
 save(critical_css="1")

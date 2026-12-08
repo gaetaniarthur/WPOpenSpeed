@@ -24,7 +24,7 @@ import postcss from 'postcss';
 import { transformSync } from 'esbuild';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
-import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, existsSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, existsSync, statSync, rmSync } from 'node:fs';
 
 // 2 (1.3.0): same version as the plugin (CRITICAL_VERSION). A file of another version is rebuilt.
 const VERSION = 2;
@@ -55,11 +55,13 @@ if (SITE.pathname !== '/' || SITE.search) die('--site must be the root of the do
 const PAGES_DIR = `${arg.out}/pages`;
 mkdirSync(PAGES_DIR, { recursive: true, mode: 0o755 });
 const USED_DIR = `${arg.out}/used`;
+const USED_VERSION = 2;
 const MAX_USED = 2 * 1024 * 1024;        // a reduced sheet bigger than this: the full one stays
 const MAX_JS = 8 * 1024 * 1024;          // script text searched for classes added by JavaScript
 const KEEP_USED_MS = 48 * 3600 * 1000;
 
-const st = { pages: 0, built: 0, kept: 0, off: 0, excluded: 0, unverifiable: 0, no_sheets: 0, failures: 0, removed: 0, bytes: 0, used_before: 0, used_after: 0, used_removed: 0 };
+const st = { pages: 0, built: 0, kept: 0, off: 0, excluded: 0, unverifiable: 0, no_sheets: 0, failures: 0, removed: 0, bytes: 0 };
+const usedStats = {};
 const unverifiable = [];
 const errors = [];
 const log = m => console.error(`wp-openspeed-critical: ${m}`);
@@ -209,18 +211,24 @@ function criticalOf(sheet, matched, selectors, fonts) {
 // Used CSS: form and open states are left out of the test too (the critical CSS does not change).
 const DYNAMIC_USED = /::?(?:checked|disabled|enabled|indeterminate|default|invalid|valid|user-invalid|user-valid|in-range|out-of-range|required|optional|read-only|read-write|empty|open|closed|popover-open|modal|fullscreen|playing|paused|target-within|focus-within|focus-visible|focus)(?![\w-])(?:\([^()]*\))?/gi;
 function forTestUsed(sel) {
+  // Attributes can change after interaction. Document queries cannot see shadow parts or slotted content.
+  if (sel.includes('[') || /::(?:part|slotted)\(/i.test(sel)) return '*';
   let s = forTest(sel).replace(DYNAMIC_USED, '').trim();
+  if (s !== sel.trim() && /:(?:is|where|not|has)\(/i.test(sel)) return '*';
+  if (/^[>+~]/.test(s)) s = '* ' + s;
   if (s === '' || /[>+~]$/.test(s)) s += ' *';
   return s;
 }
 // Classes and ids of a selector (".a", "#b").
-const marks = sel => [...sel.matchAll(/([.#])(-?[_a-zA-Z -￿][\w -￿-]*)/g)].map(m => m[1] + m[2]);
+const marks = sel => [...sel.matchAll(/([.#])(-?[_a-zA-Z\u00a0-\uffff][\w\u00a0-\uffff-]*)/g)].map(m => m[1] + m[2]);
 // The sheet with only the rules the page uses. A rule stays when one selector matches an element (states and
 // pseudo-elements left out of the test) or when its classes and ids all show up in "text" (HTML + the site's scripts).
 // @font-face and @keyframes: only those cited by what stayed. A relative url() becomes root-relative (the file is
 // served from another folder). The media stays on the <link> (the plugin only swaps the address). Returns the CSS, or
 // null when too large.
-function usedOf(sheet, used, selectors, text, keepParts) {
+// In two steps: usedRules() on every sheet; then, with what ALL of them and the HTML cite (fonts and animations
+// defined in another sheet), finishUsed() drops the @font-face and @keyframes nobody cites.
+function usedRules(sheet, used, selectors, text, keepParts) {
   const r = sheet.root.clone();
   const keep = s => {
     if (keepParts.some(x => s.includes(x))) return true;   // "Always keep" in the panel
@@ -234,18 +242,25 @@ function usedOf(sheet, used, selectors, text, keepParts) {
     const ok = x.selectors.filter(keep);
     if (!ok.length) x.remove(); else if (ok.length < x.selectors.length) x.selectors = ok;
   });
-  const citedValues = [];
-  // Rule declarations only (the font-family inside an @font-face does not cite the face itself).
-  r.walkDecls(d => { if (d.parent?.type === 'rule' && !inKeyframes(d.parent) && (/^(font|font-family|animation|animation-name)$/i.test(d.prop) || d.prop.startsWith('--'))) citedValues.push(d.value.toLowerCase()); });
-  const cited = n => { n = n.replace(/^['"]|['"]$/g, '').trim().toLowerCase(); return n !== '' && citedValues.some(v => v.includes(n)); };
+  return r;
+}
+// Values that cite fonts and animations in the rules that stayed (rule declarations only: the font-family inside an
+// @font-face does not cite the face itself).
+function citations(r, out) {
+  r.walkDecls(d => { if (d.parent?.type === 'rule' && !inKeyframes(d.parent) && (/^(font|font-family|animation|animation-name)$/i.test(d.prop) || d.prop.startsWith('--'))) out.push(d.value.toLowerCase()); });
+}
+// Returns the CSS, or null when too large.
+function finishUsed(sheet, r, citedValues) {
+  const cited = n => { n = n.replace(/^['"]|['"]$/g, '').trim().toLowerCase(); return citedValues === null || (n !== '' && citedValues.some(v => v.includes(n))); };
   r.walkAtRules(a => {
     if (/^font-face$/i.test(a.name)) { let fam = ''; a.walkDecls('font-family', d => { fam = d.value; }); if (fam && !cited(fam)) a.remove(); }
     else if (/keyframes$/i.test(a.name)) { if (!cited(a.params)) a.remove(); }
     else if (/^charset$/i.test(a.name)) a.remove();
     else if (/^import$/i.test(a.name)) a.params = absolute(a.params, sheet.base);
   });
+  // Even an empty named layer establishes cascade order.
   let changed = true;
-  while (changed) { changed = false; r.walkAtRules(a => { if (a.nodes && a.nodes.length === 0) { a.remove(); changed = true; } }); }
+  while (changed) { changed = false; r.walkAtRules(a => { if (a.nodes && a.nodes.length === 0 && !/^layer$/i.test(a.name)) { a.remove(); changed = true; } }); }
   r.walkDecls(d => { if (/url\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
   // Not minified again: the rules stay as they are in the sheet (esbuild would rewrite custom property values, 0.3s -> .3s).
   const css = r.toString().trim();
@@ -261,6 +276,7 @@ function writeUsed(css) {
     writeFileSync(tmp, css, { mode: 0o644 });
     renameSync(tmp, file);
   }
+  rmSync(`${file}.orphan`, { force: true });
   return h;
 }
 
@@ -528,9 +544,13 @@ async function processPage(path) {
   const current = readJson(file);
   // Used CSS asked for: a file without "used", or whose used CSS is gone from disk, is rebuilt too.
   const withUsed = mk.used === true;
+  if (withUsed && usedStats.used_before === undefined) Object.assign(usedStats, { used_before: 0, used_after: 0, used_removed: 0 });
   // "Always keep" (selector parts from the panel): when it changes, the file is rebuilt.
   const keepParts = withUsed && Array.isArray(mk.keep) ? mk.keep.filter(x => typeof x === 'string' && x !== '' && x.length <= 100).slice(0, 50) : [];
-  const usedOk = !withUsed || (JSON.stringify(current?.used_keep ?? null) === JSON.stringify(keepParts) && Array.isArray(current?.used) && current.used.every(h => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h) && existsSync(`${USED_DIR}/${h}.css`))));
+  const usedOk = !withUsed || (current?.used_version === USED_VERSION
+    && JSON.stringify(current?.used_keep ?? null) === JSON.stringify(keepParts)
+    && Array.isArray(current.used) && current.used.length === mk.sheets.length
+    && current.used.every(h => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h) && existsSync(`${USED_DIR}/${h}.css`))));
   if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
@@ -576,12 +596,27 @@ async function processPage(path) {
       const c = await fromSite(u.href);
       if (c && c.status === 200) text += '\n' + c.body.toString('utf8');
     }
-    extra.used = sheets.map(sh => {
-      const css = usedOf(sh, m.used, usedSelectors, text, keepParts);
+    const reduced = sheets.map(sh => usedRules(sh, m.used, usedSelectors, text, keepParts));
+    // Cited by any sheet of the page or by the HTML (inline <style> and style="...": the whole HTML, to be safe).
+    const citedValues = [text.toLowerCase()];
+    for (const r of reduced) citations(r, citedValues);
+    // A stylesheet that stays full can reference a definition in a reduced sheet.
+    const measured = new Set(sheets.map(sh => sh.base));
+    let referencesComplete = true;
+    for (const href of mk.all ?? []) {
+      const url = new URL(href, new URL(path, SITE)).href;
+      if (measured.has(url)) continue;
+      const response = await fromSite(url);
+      if (response?.status === 200) citedValues.push(response.body.toString('utf8').toLowerCase());
+      else referencesComplete = false;
+    }
+    extra.used = sheets.map((sh, i) => {
+      const css = finishUsed(sh, reduced[i], referencesComplete ? citedValues : null);
       if (css === null) return null;
-      st.used_before += sh.size; st.used_after += css.length;
+      usedStats.used_before += sh.size; usedStats.used_after += css.length;
       return writeUsed(css);
     });
+    extra.used_version = USED_VERSION;
     extra.used_keep = keepParts;
   }
   write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out, fonts: m.preload, backgrounds: m.backgrounds, ...extra });
@@ -624,15 +659,26 @@ if (!arg.page.length && existsSync(USED_DIR)) {
     const j = readJson(`${PAGES_DIR}/${f}`);
     if (Array.isArray(j?.used)) for (const h of j.used) if (typeof h === 'string') cited.add(`${h}.css`);
   }
+  // Start the grace period on first observing an orphan, even after a long gap between runs.
   for (const f of readdirSync(USED_DIR)) {
-    if (cited.has(f)) continue;
-    try { if (Date.now() - statSync(`${USED_DIR}/${f}`).mtimeMs > KEEP_USED_MS) { unlinkSync(`${USED_DIR}/${f}`); st.used_removed++; } } catch { /* next */ }
+    if (!/^[0-9a-f]{32}\.css$/.test(f)) continue;
+    const file = `${USED_DIR}/${f}`;
+    const marker = `${file}.orphan`;
+    if (cited.has(f)) {
+      rmSync(marker, { force: true });
+    } else if (!existsSync(marker)) {
+      writeFileSync(marker, '', { flag: 'wx', mode: 0o600 });
+    } else if (Date.now() - statSync(marker).mtimeMs > KEEP_USED_MS) {
+      unlinkSync(file);
+      unlinkSync(marker);
+      usedStats.used_removed = (usedStats.used_removed ?? 0) + 1;
+    }
   }
 }
-write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(), complete: !arg.page.length, ...st, errors: errors.slice(0, 20), unverifiable_pages: unverifiable.slice(0, 20) });
+write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(), complete: !arg.page.length, ...st, ...usedStats, errors: errors.slice(0, 20), unverifiable_pages: unverifiable.slice(0, 20) });
 for (const e of errors.slice(0, 20)) log(`failed: ${e}`);
 console.log(`wp-openspeed-critical: ${st.pages} pages: ${st.built} built, ${st.kept} kept, ${st.off} off, ${st.excluded} excluded, ${st.unverifiable} unverifiable, ${st.no_sheets} without sheets, ${st.failures} failed, ${st.removed} removed; ${Math.round(st.bytes / 1024)} KB written`
-  + (st.used_before ? `; used CSS: ${Math.round(st.used_before / 1024)} -> ${Math.round(st.used_after / 1024)} KB` : ''));
+  + (usedStats.used_before ? `; used CSS: ${Math.round(usedStats.used_before / 1024)} -> ${Math.round(usedStats.used_after / 1024)} KB` : ''));
 // Any failed page fails the run (exit 3, partial; 1 when none worked). The good pages are already written; the caller
 // records the failure and retries.
 process.exit(!st.failures ? 0 : st.failures === st.pages ? 1 : 3);

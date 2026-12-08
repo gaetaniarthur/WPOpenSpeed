@@ -92,7 +92,7 @@ case "${1:-}" in
     out=$(timeout --kill-after=20 "$CRITICAL_TIMEOUT" docker run --rm --pull never --name "$name" --network "$NET" \
       --user "$CRITICAL_UID:$CRITICAL_UID" --cap-drop ALL --security-opt no-new-privileges --read-only \
       --tmpfs /tmp:size=512m --shm-size 256m --memory 1200m --memory-swap 1200m --pids-limit 512 --cpus 1 \
-      --mount "$DATA" "$IMG" --origin="$FROM" --site="$SITE_URL" --out=/data/critical "$@" 2>&1)
+      --mount "$DATA" --entrypoint flock "$IMG" -F /data/critical node /opt/wp-openspeed-critical/wp-openspeed-critical.mjs --origin="$FROM" --site="$SITE_URL" --out=/data/critical "$@" 2>&1)
     rc=$?
     set -e
     if (( rc == 124 || rc == 137 )); then docker kill "$name" >/dev/null 2>&1 || true; log "timed out (${CRITICAL_TIMEOUT}s)"; fi

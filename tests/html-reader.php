@@ -239,8 +239,8 @@ $cf = $m('critical_file')('/used/');
 @mkdir(OPENSPEED_DATA_DIR . '/critical/used', 0777, true);
 $h1 = str_repeat('a', 32);
 file_put_contents(OPENSPEED_DATA_DIR . "/critical/used/$h1.css", '.a{height:1px}');
-$put = fn($used) => file_put_contents($cf, json_encode(['version' => 2, 'path' => '/used/', 'signature' => $sig($pu), 'fonts' => [], 'backgrounds' => [],
-    'sheets' => [['href' => '/t/css/a.css', 'css' => '.a{color:red}'], ['href' => '/t/css/b.css', 'css' => '']], 'used' => $used]));
+$put = function ($used) use (&$pu, $cf, $sig) { return file_put_contents($cf, json_encode(['version' => 2, 'path' => '/used/', 'signature' => $sig($pu), 'fonts' => [], 'backgrounds' => [],
+    'sheets' => [['href' => '/t/css/a.css', 'css' => '.a{color:red}'], ['href' => '/t/css/b.css', 'css' => '']], 'used_version' => 2, 'used' => $used])); };
 $put([$h1, str_repeat('b', 32)]);
 $o = $critical($pu, ['critical_css' => 1, 'used_css' => 1]);
 $ok(strpos($o, '<link id="s1" rel="stylesheet" href="/openspeed-used/' . $h1 . '.css" data-href="/x.css" media="print"') !== false
@@ -258,6 +258,22 @@ $mkr = fn($o) => preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $o,
 $ok(($mkr($critical($pu, ['critical_css' => 1, 'used_css' => 1]))['used'] ?? null) === true && ($mkr($critical($pu, ['critical_css' => 1, 'used_css' => 1]))['keep'] ?? null) === ['recaptcha'] && !isset($mkr($critical($pu, ['critical_css' => 1]))['used'])
     && !isset($mkr($critical($pu, ['used_css' => 1, 'preload_fonts' => 1]))['used']), 'used CSS: the marker asks for it only with the option and the critical CSS on');
 unset($_GET['openspeed-nocritical']);
+// href by the reader's offsets; "href=" in another attribute does not count; glued attribute; SRI stays full.
+$pu = $page('<link id="s1" rel="stylesheet" title="Theme href=abc" href="/t/css/a.css"><link id="s2" rel="stylesheet"href="/t/css/b.css" integrity="sha384-x">', '<p class="a">x</p>');
+$put([$h1, $h1]);
+$o = $critical($pu, ['critical_css' => 1, 'used_css' => 1]);
+$ok(strpos($o, '<link id="s1" rel="stylesheet" title="Theme href=abc" href="/openspeed-used/' . $h1 . '.css" media="print"') !== false
+    && strpos($o, '<link id="s2" rel="stylesheet"href="/t/css/b.css" integrity="sha384-x" media="print"') !== false && substr_count($o, '/openspeed-used/') === 1,
+    'used CSS: the real href changes (not the title text); a <link> with integrity (SRI) keeps the full sheet');
+$pu = $page('<link id="s1" rel="stylesheet"href="/t/css/a.css"><link id="s2" rel="stylesheet" href="/t/css/b.css">', '<p class="a">x</p>');
+$put([$h1, null]);
+$legacy = json_decode(file_get_contents($cf), true);
+unset($legacy['used_version']);
+file_put_contents($cf, json_encode($legacy));
+$ok(strpos($critical($pu, ['critical_css' => 1, 'used_css' => 1]), '/openspeed-used/') === false, 'legacy used CSS stays full until regenerated');
+$put([$h1, null]);
+$ok(strpos($critical($pu, ['critical_css' => 1, 'used_css' => 1]), '<link id="s1" rel="stylesheet"href="/openspeed-used/' . $h1 . '.css" media="print"') !== false,
+    'used CSS: an href glued to the previous attribute changes too');
 @unlink($cf);
 @unlink(OPENSPEED_DATA_DIR . "/critical/used/$h1.css");
 
