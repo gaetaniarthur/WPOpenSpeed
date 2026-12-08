@@ -231,10 +231,12 @@ function firstScreenBackgrounds(H) {
       const x = new URL(u, location.href);
       if (x.origin !== location.origin) return x.href;
       let p = x.pathname; try { p = decodeURIComponent(p); } catch { /* kept */ }
-      return p + x.search;
+      // raw query, as in the HTML (URL() would encode spaces and accents, and the plugin compares the raw one)
+      const q = u.split('#')[0], i = q.indexOf('?');
+      return p + (i >= 0 && i < q.length - 1 ? q.slice(i) : '');
     } catch { return null; }
   };
-  for (const e of document.querySelectorAll('[data-openspeed-bg], [style*="background"]')) {
+  for (const e of document.querySelectorAll('[data-openspeed-bg], [style*="background" i]')) {
     const u = e.getAttribute('data-openspeed-bg') || (/url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(e.style.backgroundImage || '') || [])[1];
     if (!u) continue;
     let fixed = false;

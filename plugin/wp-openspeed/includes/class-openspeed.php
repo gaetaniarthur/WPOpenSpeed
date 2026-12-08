@@ -132,7 +132,7 @@ final class OpenSpeed {
             }
             // Last: the critical CSS applies to the final sheet addresses (copies included) and must know which
             // scripts run before the interaction (the ones not delayed enter the signature). Touches only <link>/<style>.
-            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || !empty($o['measured_backgrounds']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
+            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || (!empty($o['measured_backgrounds']) && !empty($o['lazyload'])) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
                 $html = self::critical($html, $o);
             }
         } catch (\Throwable $e) {
@@ -705,7 +705,7 @@ final class OpenSpeed {
     /** Can the background wait? Lazy load exclusions, already deferred, another url() in the style, !important. */
     private static function can_defer_background($html, array $t, array $m) {
         return !(self::excluded(substr($html, $t['i'], $t['f'] - $t['i']), self::list_option('lazy_exclusions')) || isset($t['a']['data-openspeed-bg'])
-            || stripos($m[1] . $m[3], 'url(') !== false || preg_match('#^\s*!\s*important#i', $m[3]));
+            || stripos($m[1] . $m[3], 'url(') !== false || preg_match('#^\s*(?:!\s*important|,)#i', $m[3]));
     }
 
     /** Replaces the style holding the background with data-openspeed-bg (+ the rest of the style): an edit or null. */
@@ -735,6 +735,10 @@ final class OpenSpeed {
     /** Address of a background as the generator writes it (decoded path + query), or null (other site, relative, ".."). */
     private static function background_address($u) {
         $p = wp_parse_url(trim(html_entity_decode((string) $u, ENT_QUOTES | ENT_HTML5)));
+        // "/./" goes away as in the browser; the query stays raw, as the generator records it.
+        if (is_array($p) && isset($p['path'])) {
+            $p['path'] = preg_replace('#(?<=/)\.(?:/|$)#', '', $p['path']);
+        }
         if (!is_array($p) || empty($p['path']) || (isset($p['scheme']) && !in_array(strtolower($p['scheme']), ['http', 'https'], true))) {
             return null;
         }
@@ -1320,7 +1324,7 @@ final class OpenSpeed {
             return $html;
         }
         [$files, $bad] = self::page_files($html);
-        $state = empty($o['critical_css']) && empty($o['preload_fonts']) && empty($o['measured_backgrounds']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
+        $state = empty($o['critical_css']) && empty($o['preload_fonts']) && (empty($o['measured_backgrounds']) || empty($o['lazyload'])) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
             : ($bad !== null ? 'unverifiable' : 'on'));
         $sig = self::critical_signature($sheets, $files, $html);
         if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
@@ -1374,10 +1378,6 @@ final class OpenSpeed {
                 return $html;
             }
         }
-        // Measured backgrounds: before the sheets (it only touches the <body>).
-        if (!empty($o['measured_backgrounds']) && !empty($o['lazyload']) && is_array($j['backgrounds'] ?? null)) {
-            $html = self::measured_backgrounds($html, $j['backgrounds']);
-        }
         // From the end to the start: earlier offsets stay valid.
         for ($i = empty($o['critical_css']) ? -1 : count($sheets) - 1; $i >= 0; $i--) {
             [$pos, $len, , $media, $medias, $id0] = $sheets[$i];
@@ -1397,6 +1397,11 @@ final class OpenSpeed {
             $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', $async, 1);
             $new = ($css !== '' ? '<style id="' . esc_attr($id) . '" data-openspeed-critical>' . $css . '</style>' : '') . $async . '<noscript>' . $tag . '</noscript>';
             $html = substr($html, 0, $pos) . $new . substr($html, $pos + $len);
+        }
+        // Measured backgrounds: after the sheets (an inline background before a sheet, in the <head> of malformed HTML,
+        // would shift the offsets the loop above uses); it reads the HTML again.
+        if (!empty($o['measured_backgrounds']) && !empty($o['lazyload']) && is_array($j['backgrounds'] ?? null)) {
+            $html = self::measured_backgrounds($html, $j['backgrounds']);
         }
         // Font preload: last (it changes the offsets at the start of the <head>).
         if (!empty($o['preload_fonts']) && is_array($j['fonts'] ?? null) && $j['fonts']) {

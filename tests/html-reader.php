@@ -209,6 +209,27 @@ $ok(substr_count($mb($o2, ['/i/top.jpg']), 'querySelectorAll("[data-openspeed-bg
     'backgrounds: after lazy loading (which already added the loader): the first two wait and the loader is not repeated');
 $ok($mb($c, ['/i/a.jpg', '/i/b.jpg', '/i/top.jpg']) === $c && $mb('<html><body><div style="background-image:url(/i/a.jpg)">a</div>', []) === '<html><body><div style="background-image:url(/i/a.jpg)">a</div>',
     'backgrounds: everything listed: no change; without a real </body> (no loader): no change');
+$ok($addr('/i/./a.jpg') === '/i/a.jpg' && $addr('/i/././a.jpg') === '/i/a.jpg' && $addr('/i/.hidden/a.jpg') === '/i/.hidden/a.jpg' && $addr('/i/a.jpg?q=olá mundo') === '/i/a.jpg?q=olá mundo',
+    'backgrounds: "/./" goes away as in the browser; raw query, as the generator writes it');
+$g3 = $page('', '<div style="background-image:url(/i/g.jpg), linear-gradient(red,blue)">g</div>');
+$ok(strpos($mb($g3, []), 'url(/i/g.jpg), linear-gradient(red,blue)') !== false && strpos($lazy($g3 . $g3 . $g3), 'data-openspeed-bg') === false,
+    'backgrounds: a layer list (url(), gradient) stays, in measured backgrounds and in lazy loading');
+$_SERVER['REQUEST_URI'] = '/bg-in-head/';
+$bad = '<!doctype html><html><head><meta charset="utf-8"><div style="background-image:url(/i/a.jpg)">x</div><link id="s1" rel="stylesheet" href="/t/css/a.css"></head><body><p>hi</p></body></html>';
+$cf = $m('critical_file')('/bg-in-head/');
+@mkdir(dirname($cf), 0777, true);
+file_put_contents($cf, json_encode(['version' => 2, 'path' => '/bg-in-head/', 'signature' => $sig($bad),
+    'sheets' => [['href' => '/t/css/a.css', 'css' => '.x{color:red}']], 'fonts' => [], 'backgrounds' => []]));
+$o = $critical($bad, ['critical_css' => 1, 'lazyload' => 1, 'measured_backgrounds' => 1]);
+$ok(strpos($o, '<style id="s1-critical" data-openspeed-critical>.x{color:red}</style><link id="s1" rel="stylesheet" href="/t/css/a.css" media="print"') !== false
+    && strpos($o, '<noscript><link id="s1" rel="stylesheet" href="/t/css/a.css"></noscript></head><body>') !== false && strpos($o, 'data-openspeed-bg="/i/a.jpg"') !== false,
+    'backgrounds: inline background before the sheet (in the <head> of malformed HTML): whole critical CSS, background deferred');
+$_GET['openspeed-nocritical'] = '1';
+$o = $critical($bad, ['measured_backgrounds' => 1, 'lazyload' => 0]);
+$ok(preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $o, $mk) && json_decode(base64_decode($mk[1]), true)['state'] === 'off',
+    'backgrounds: measured backgrounds with lazy loading off: marker "off" (the generator does not measure for nothing)');
+unset($_GET['openspeed-nocritical']);
+@unlink($cf);
 
 $t = microtime(true);
 $read($g . ' ');

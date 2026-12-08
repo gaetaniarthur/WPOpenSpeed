@@ -8,6 +8,8 @@
   included (the fixed rule keeps them). A fixed/sticky element counts as first screen; backgrounds of another site or
   with a relative address stay. A changed page or a file without the list keeps the fixed rule. On a real Elementor
   home page, two call-to-action backgrounds far below the fold (127 KB) stopped loading up front, with the same pixels.
+- Lazy loading: an inline layer list that starts with an image (`background-image:url(...), linear-gradient(...)`) is
+  no longer deferred (the style was left as `style=", linear-gradient(...)"`).
 - **Missing image dimensions** (optional, off by default): a real `<img>` without `width`/`height` gets them from the
   file on disk (`getimagesize`, header only), so the browser reserves the box before the image arrives (CLS). With one
   of the two in the tag, the other comes from the file's ratio. Only files of this site (same host and port, no `..`),
