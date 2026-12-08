@@ -483,51 +483,59 @@ msgstr "Pré-carregar as fontes da página"
 msgid "(the web fonts that draw the first screen, measured by wp-openspeed-critical, at most 2, right at the start of the <head>: the text does not jump when the font arrives; costs a little of the first paint)"
 msgstr "(as fontes da web que desenham a primeira tela, medidas pelo wp-openspeed-critical, no máximo 2, logo no começo do <head>: o texto não pula quando a fonte chega; custa um pouco da primeira pintura)"
 
-#: includes/class-openspeed-admin.php:499
+#: includes/class-openspeed-admin.php:498
+msgid "Defer backgrounds by measurement"
+msgstr "Adiar os fundos pela medição"
+
+#: includes/class-openspeed-admin.php:498
+msgid "(the generator sees which inline backgrounds show on the first screen of the phone and the desktop; the others load only when they come near, the first two included, which lazy loading otherwise keeps. Needs lazy loading on.)"
+msgstr "(o gerador vê quais fundos inline aparecem na primeira tela do celular e do computador; os outros só carregam quando chegam perto, inclusive os 2 primeiros, que o lazyload mantém. Precisa do lazyload ligado.)"
+
+#: includes/class-openspeed-admin.php:500
 msgid "Never delay these scripts"
 msgstr "Nunca adiar estes scripts"
 
-#: includes/class-openspeed-admin.php:499
+#: includes/class-openspeed-admin.php:500
 msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do endereço ou do código; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-openspeed-admin.php:501
+#: includes/class-openspeed-admin.php:502
 msgid "Never lazy load"
 msgstr "Nunca carregar tardiamente"
 
-#: includes/class-openspeed-admin.php:501
+#: includes/class-openspeed-admin.php:502
 msgid "(one per line: class, file name or part of the tag)"
 msgstr "(um por linha: classe, nome do arquivo ou parte da tag)"
 
-#: includes/class-openspeed-admin.php:503
+#: includes/class-openspeed-admin.php:504
 msgid "Never minify these files"
 msgstr "Nunca minificar estes arquivos"
 
-#: includes/class-openspeed-admin.php:503
+#: includes/class-openspeed-admin.php:504
 msgid "(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do caminho, como wp-content/themes/meu-tema/style.css; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-openspeed-admin.php:505
+#: includes/class-openspeed-admin.php:506
 msgid "No critical CSS on these pages"
 msgstr "Sem CSS crítico nestas páginas"
 
-#: includes/class-openspeed-admin.php:505
+#: includes/class-openspeed-admin.php:506
 msgid "(one per line: part of the path, such as /contact/; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do caminho, como /contato/; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-openspeed-admin.php:508
+#: includes/class-openspeed-admin.php:509
 msgid "A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh."
 msgstr "Um script também pode ficar de fora com o atributo data-openspeed-nodelay, uma tag link ou script pode pular a minificação com data-openspeed-nominify, e um link de folha de estilo pode ficar sem CSS crítico com data-openspeed-nocritical. Salvar pede uma renovação completa do cache."
 
-#: includes/class-openspeed-admin.php:509
+#: includes/class-openspeed-admin.php:510
 msgid "Save settings"
 msgstr "Salvar configurações"
 
-#: includes/class-openspeed-admin.php:510
+#: includes/class-openspeed-admin.php:511
 msgid "Restore the default settings?"
 msgstr "Restaurar as configurações padrão?"
 
-#: includes/class-openspeed-admin.php:510
+#: includes/class-openspeed-admin.php:511
 msgid "Restore defaults"
 msgstr "Restaurar padrão"
 

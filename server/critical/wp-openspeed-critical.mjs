@@ -218,6 +218,33 @@ class Unverifiable extends Error {}
 // family (sans-serif...) before it draws with the system font and ends the search; the faces of that family with the
 // same style and a covering weight, and only the subsets (unicode-range) that have a character of the text, give the
 // addresses (src). Runs in the browser; only readable sheets (of this site). Returns [[address, area], ...].
+// Inline backgrounds (style="background-image:url(...)" or already deferred by the plugin, data-openspeed-bg) on the
+// first screen (+ MARGIN), on this screen. A fixed/sticky element (itself or an ancestor) counts as first screen (it
+// shows while scrolling without coming near through the flow); one without a box (display:none) does not (the browser
+// does not download it; if it shows later, the plugin's loader takes it when it comes near). Address normalized as the
+// plugin does: of this site, the (decoded) path + query; of another site, the whole address.
+function firstScreenBackgrounds(H) {
+  const out = new Set();
+  const pinned = x => /^(fixed|sticky)$/.test(getComputedStyle(x).position);
+  const norm = u => {
+    try {
+      const x = new URL(u, location.href);
+      if (x.origin !== location.origin) return x.href;
+      let p = x.pathname; try { p = decodeURIComponent(p); } catch { /* kept */ }
+      return p + x.search;
+    } catch { return null; }
+  };
+  for (const e of document.querySelectorAll('[data-openspeed-bg], [style*="background"]')) {
+    const u = e.getAttribute('data-openspeed-bg') || (/url\(\s*['"]?([^'")]+)['"]?\s*\)/i.exec(e.style.backgroundImage || '') || [])[1];
+    if (!u) continue;
+    let fixed = false;
+    for (let a = e; a && a !== document.documentElement; a = a.parentElement) if (pinned(a)) { fixed = true; break; }
+    const r = e.getBoundingClientRect();
+    if (fixed || ((r.width || r.height) && r.top + scrollY < H)) { const n = norm(u.trim()); if (n) out.add(n); }
+  }
+  return [...out];
+}
+
 function firstScreenFonts() {
   const faces = [];
   const rules = (rs, base) => {
@@ -307,7 +334,7 @@ function firstScreenFonts() {
 }
 
 async function measure(html, path, selectors, checked, delayedInHtml) {
-  const matched = new Set(), fonts = new Set(), fontStart = new Map(), firstScreen = new Map();
+  const matched = new Set(), fonts = new Set(), fontStart = new Map(), firstScreen = new Map(), backgrounds = new Set();
   // What a script asks for while loading (imported module, import(), inserted script or sheet, fetch, XHR) is not in
   // the HTML and the signature does not cover it. Every request of these kinds must be in the plugin's checked list.
   const CHECKED_TYPES = new Set(['script', 'stylesheet', 'fetch', 'xhr', 'eventsource', 'websocket']);
@@ -379,6 +406,7 @@ async function measure(html, path, selectors, checked, delayedInHtml) {
       const left = await pg.evaluate(t => document.querySelectorAll(`script[type="${t}"]`).length, DELAYED);
       if (left !== delayedInHtml) throw new Error(`delayed scripts ran during the measurement (${delayedInHtml - left})`);
       for (const [u, a] of await pg.evaluate(firstScreenFonts)) firstScreen.set(u, (firstScreen.get(u) || 0) + a);
+      for (const u of await pg.evaluate(firstScreenBackgrounds, vp.height + MARGIN)) backgrounds.add(u);
       const names = await pg.evaluate(() => performance.getEntriesByType('resource').map(e => [e.name, e.startTime]).filter(([n]) => /\.(woff2?|ttf|otf|eot)(\?|#|$)/i.test(n)));
       for (const [n, t] of names) {
         fonts.add(new URL(n).pathname);
@@ -391,7 +419,7 @@ async function measure(html, path, selectors, checked, delayedInHtml) {
   // cover the largest area (tie: the one requested first). Path with the query, as the CSS asks for it.
   const preload = [...fontStart].filter(([n]) => firstScreen.get(n) > 0 && new URL(n).origin === SITE.origin && /\.woff2$/i.test(new URL(n).pathname))
     .sort((a, b) => firstScreen.get(b[0]) - firstScreen.get(a[0]) || a[1] - b[1]).slice(0, 2).map(([n]) => { const u = new URL(n); return u.pathname + u.search; });
-  return { matched, fonts, preload };
+  return { matched, fonts, preload, backgrounds: [...backgrounds].sort() };
 }
 
 // Marker the plugin adds with ?openspeed-nocritical=1: <!--openspeed-critical BASE64(JSON)-->
@@ -419,7 +447,7 @@ async function processPage(path) {
   if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets) || !Number.isInteger(mk.delayed)) throw new Error('invalid marker');
   if (!mk.sheets.length) { remove(file); st.no_sheets++; return; }
   const current = readJson(file);
-  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts)) { st.kept++; return; }
+  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds)) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
   const sheets = [];
@@ -448,7 +476,7 @@ async function processPage(path) {
   const out = sheets.map(s => ({ href: s.href, css: criticalOf(s, m.matched, selectors, m.fonts) }));
   const total = out.reduce((n, s) => n + s.css.length, 0);
   if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
-  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out, fonts: m.preload });
+  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out, fonts: m.preload, backgrounds: m.backgrounds });
   st.built++; st.bytes += total;
 }
 

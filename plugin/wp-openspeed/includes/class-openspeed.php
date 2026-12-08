@@ -33,7 +33,7 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
-                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0,
+                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0, 'measured_backgrounds' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
                 'minify_exclusions' => [], 'critical_exclusions' => [],
             ], is_array($saved) ? $saved : []);
@@ -132,7 +132,7 @@ final class OpenSpeed {
             }
             // Last: the critical CSS applies to the final sheet addresses (copies included) and must know which
             // scripts run before the interaction (the ones not delayed enter the signature). Touches only <link>/<style>.
-            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
+            if (is_string($html) && (!empty($o['critical_css']) || !empty($o['preload_fonts']) || !empty($o['measured_backgrounds']) || isset($_GET[self::CRITICAL_PARAM]))) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only switch
                 $html = self::critical($html, $o);
             }
         } catch (\Throwable $e) {
@@ -676,34 +676,113 @@ final class OpenSpeed {
                     continue;
                 }
                 $edits[] = [$t['i'] + 7, 0, ' loading="lazy"'];
-            } elseif (in_array($t['n'], ['div', 'section', 'a', 'span', 'figure'], true) && ($t['a']['style'][2] ?? '') === '"'
-                && preg_match('#^(.*?)background-image:\s*url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)\s*;?(.*)$#is', $t['a']['style'][0], $m)) {
-                // Inline backgrounds (style="background-image:url(...)"), as page builders print them. The first two stay.
+            } elseif (($m = self::inline_background($t)) !== null) {
+                // Inline backgrounds (style="background-image:url(...)"), as page builders print them. The first two stay
+                // (with measured backgrounds, the ones off the first screen go later, in the critical CSS step).
                 $b++;
-                if ($b <= 2 || self::excluded($tag, $exclusions) || isset($t['a']['data-openspeed-bg'])
-                    || stripos($m[1] . $m[3], 'url(') !== false || preg_match('#^\s*!\s*important#i', $m[3])) {
+                if ($b <= 2 || !self::can_defer_background($html, $t, $m) || ($e = self::background_edit($html, $t, $m)) === null) {
                     continue;
                 }
-                $rest = trim($m[1] . $m[3]);
-                foreach ($t['l'] as [$name, $start, $stop]) {
-                    if ($name !== 'style') {
-                        continue;
-                    }
-                    if ($start > $t['i'] && strpos("\t\n\f\r ", $html[$start - 1]) !== false) {
-                        $start--;
-                    }
-                    $edits[] = [$start, $stop - $start, ' data-openspeed-bg="' . esc_attr($m[2]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '')];
-                    break;
-                }
+                $edits[] = $e;
             }
         }
         $end = self::body_end($d);
         if ($b > 2 && $end !== null && array_filter($edits, static fn($e) => strpos($e[2], 'data-openspeed-bg=') !== false)) {
-            $edits[] = [$end, 0, '<script data-openspeed-nodelay>(function(){var e=[].slice.call(document.querySelectorAll("[data-openspeed-bg]"));'
-                . 'function s(x){x.style.backgroundImage="url(\""+x.getAttribute("data-openspeed-bg")+"\")";x.removeAttribute("data-openspeed-bg")}'
-                . 'if(!("IntersectionObserver" in window)){e.forEach(s);return}'
-                . 'var o=new IntersectionObserver(function(v){v.forEach(function(i){if(i.isIntersecting){s(i.target);o.unobserve(i.target)}})},{rootMargin:"300px"});'
-                . 'e.forEach(function(x){o.observe(x)})})();</script>'];
+            $edits[] = [$end, 0, self::background_loader()];
+        }
+        return self::apply_edits($html, $edits);
+    }
+
+    /** Inline background of a real tag (div, section, a, span, figure; style in double quotes): the match [, before, url, after] or null. */
+    private static function inline_background(array $t) {
+        if (!in_array($t['n'], ['div', 'section', 'a', 'span', 'figure'], true) || ($t['a']['style'][2] ?? '') !== '"'
+            || !preg_match('#^(.*?)background-image:\s*url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)\s*;?(.*)$#is', $t['a']['style'][0], $m)) {
+            return null;
+        }
+        return $m;
+    }
+
+    /** Can the background wait? Lazy load exclusions, already deferred, another url() in the style, !important. */
+    private static function can_defer_background($html, array $t, array $m) {
+        return !(self::excluded(substr($html, $t['i'], $t['f'] - $t['i']), self::list_option('lazy_exclusions')) || isset($t['a']['data-openspeed-bg'])
+            || stripos($m[1] . $m[3], 'url(') !== false || preg_match('#^\s*!\s*important#i', $m[3]));
+    }
+
+    /** Replaces the style holding the background with data-openspeed-bg (+ the rest of the style): an edit or null. */
+    private static function background_edit($html, array $t, array $m) {
+        $rest = trim($m[1] . $m[3]);
+        foreach ($t['l'] as [$name, $start, $stop]) {
+            if ($name !== 'style') {
+                continue;
+            }
+            if ($start > $t['i'] && strpos("\t\n\f\r ", $html[$start - 1]) !== false) {
+                $start--;
+            }
+            return [$start, $stop - $start, ' data-openspeed-bg="' . esc_attr($m[2]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '')];
+        }
+        return null;
+    }
+
+    /** Loader of the deferred backgrounds: sets each one when it comes near the screen. */
+    private static function background_loader() {
+        return '<script data-openspeed-nodelay>(function(){var e=[].slice.call(document.querySelectorAll("[data-openspeed-bg]"));'
+            . 'function s(x){x.style.backgroundImage="url(\""+x.getAttribute("data-openspeed-bg")+"\")";x.removeAttribute("data-openspeed-bg")}'
+            . 'if(!("IntersectionObserver" in window)){e.forEach(s);return}'
+            . 'var o=new IntersectionObserver(function(v){v.forEach(function(i){if(i.isIntersecting){s(i.target);o.unobserve(i.target)}})},{rootMargin:"300px"});'
+            . 'e.forEach(function(x){o.observe(x)})})();</script>';
+    }
+
+    /** Address of a background as the generator writes it (decoded path + query), or null (other site, relative, ".."). */
+    private static function background_address($u) {
+        $p = wp_parse_url(trim(html_entity_decode((string) $u, ENT_QUOTES | ENT_HTML5)));
+        if (!is_array($p) || empty($p['path']) || (isset($p['scheme']) && !in_array(strtolower($p['scheme']), ['http', 'https'], true))) {
+            return null;
+        }
+        $rel = self::site_rel($p);
+        return $rel === null ? null : self::site_base() . '/' . $rel . (isset($p['query']) && $p['query'] !== '' ? '?' . $p['query'] : '');
+    }
+
+    /**
+     * Measured backgrounds: the generator writes down the inline backgrounds that show on the first screen (+400 px) of
+     * the phone or the desktop ("backgrounds"); here, once the signature matches, every real inline background NOT on
+     * that list becomes data-openspeed-bg (the first two included, which the fixed lazy load rule keeps). Same rules as
+     * lazy loading (exclusions, !important, another url()); a background of another site or with a relative address
+     * stays. The loader goes before the real </body> when the page does not have it yet; without a real </body>,
+     * nothing changes.
+     */
+    private static function measured_backgrounds($html, array $top) {
+        $d = self::read_html($html);
+        if ($d === null) {
+            return $html;
+        }
+        $top = array_flip(array_filter($top, 'is_string'));
+        $edits = [];
+        $has = false;
+        foreach ($d['tags'] as $t) {
+            if (!$t['r']) {
+                continue;
+            }
+            if ($t['n'] === 'script' && !$t['x'] && isset($t['c']) && strpos(substr($html, $t['c'][0], $t['c'][1] - $t['c'][0]), 'querySelectorAll("[data-openspeed-bg]")') !== false) {
+                $has = true;
+            }
+            if ($t['x'] || ($m = self::inline_background($t)) === null || !self::can_defer_background($html, $t, $m)) {
+                continue;
+            }
+            $a = self::background_address($m[2]);
+            if ($a === null || isset($top[$a]) || ($e = self::background_edit($html, $t, $m)) === null) {
+                continue;
+            }
+            $edits[] = $e;
+        }
+        if (!$edits) {
+            return $html;
+        }
+        if (!$has) {
+            $end = self::body_end($d);
+            if ($end === null) {
+                return $html;
+            }
+            $edits[] = [$end, 0, self::background_loader()];
         }
         return self::apply_edits($html, $edits);
     }
@@ -1241,7 +1320,7 @@ final class OpenSpeed {
             return $html;
         }
         [$files, $bad] = self::page_files($html);
-        $state = empty($o['critical_css']) && empty($o['preload_fonts']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
+        $state = empty($o['critical_css']) && empty($o['preload_fonts']) && empty($o['measured_backgrounds']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
             : ($bad !== null ? 'unverifiable' : 'on'));
         $sig = self::critical_signature($sheets, $files, $html);
         if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
@@ -1294,6 +1373,10 @@ final class OpenSpeed {
             if (($j['sheets'][$i]['href'] ?? null) !== $f[2] || !is_string($j['sheets'][$i]['css'] ?? null)) {
                 return $html;
             }
+        }
+        // Measured backgrounds: before the sheets (it only touches the <body>).
+        if (!empty($o['measured_backgrounds']) && !empty($o['lazyload']) && is_array($j['backgrounds'] ?? null)) {
+            $html = self::measured_backgrounds($html, $j['backgrounds']);
         }
         // From the end to the start: earlier offsets stay valid.
         for ($i = empty($o['critical_css']) ? -1 : count($sheets) - 1; $i >= 0; $i--) {

@@ -1,6 +1,6 @@
 <?php
 // Unit tests of the HTML reader (1.3.0) and of everything that edits the page through it: critical CSS sheets, page
-// files, signature, generator marker, script delay, lazy loading / LCP preload, inline backgrounds, font preload and missing image dimensions.
+// files, signature, generator marker, script delay, lazy loading / LCP preload, inline backgrounds, font preload, missing image dimensions and measured backgrounds.
 // No WordPress needed: a few stubs below. Usage: php tests/html-reader.php   (exit 1 when a case fails)
 $root = sys_get_temp_dir() . '/openspeed-reader-' . getmypid();
 @mkdir("$root/t/css", 0777, true);
@@ -186,6 +186,29 @@ $ok(!function_exists('exif_read_data') ? (print("     (no exif extension: the ro
 $o = $lazy($dim($page('', '<img src="/t/i/a.png" loading="lazy"><img src="/t/i/g.gif"><img src="/t/i/a.png">')));
 $ok(strpos($o, '<img fetchpriority="high" width="800" height="600" src="/t/i/a.png">') !== false && strpos($o, '<img width="64" height="32" src="/t/i/g.gif">') !== false
     && strpos($o, '<img loading="lazy" decoding="async" width="800" height="600" src="/t/i/a.png">') !== false, 'dimensions: together with lazy loading and the first image priority');
+
+// ---- Measured backgrounds ----
+$addr = $m('background_address');
+$mb = $m('measured_backgrounds');
+$ok($addr('/a%20b.jpg?x=1&amp;y=2') === '/a b.jpg?x=1&y=2' && $addr('https://site.test/i/a.jpg') === '/i/a.jpg' && $addr(' /i/a.jpg ') === '/i/a.jpg' && $addr('/i/a.jpg?') === '/i/a.jpg'
+    && $addr('//other.test/a.jpg') === null && $addr('https://other.test/a.jpg') === null && $addr('i/a.jpg') === null && $addr('/i/../a.jpg') === null && $addr('javascript:/a.jpg') === null,
+    'backgrounds: address as the generator writes it (decoded path + query); other site, relative and ".." not');
+$c = $page('', '<div class="a" style="height:1px;background-image:url(/i/a.jpg)">a</div><section style="background-image: url(\'/i/b.jpg\');color:red">b</section>'
+    . '<div style="background-image:url(/i/top.jpg)">t</div><div style="background-image:url(https://other.test/x.jpg)">x</div><div style="background-image:url(i/rel.jpg)">r</div>'
+    . '<div style="background-image:url(/i/c.jpg) !important">i</div><div style="background-image:url(/i/d.jpg), url(/i/e.jpg)">2</div><p style="background-image:url(/i/p.jpg)">p</p>'
+    . '<script>var s=\'<div style="background-image:url(/i/s.jpg)">\';</script><!-- <div style="background-image:url(/i/k.jpg)"> -->');
+$o = $mb($c, ['/i/top.jpg']);
+$ok(strpos($o, '<div class="a" data-openspeed-bg="/i/a.jpg" style="height:1px;">') !== false && strpos($o, '<section data-openspeed-bg="/i/b.jpg" style="color:red">') !== false
+    && strpos($o, '<div style="background-image:url(/i/top.jpg)">') !== false && strpos($o, 'url(https://other.test/x.jpg)') !== false && strpos($o, 'url(i/rel.jpg)') !== false
+    && strpos($o, 'url(/i/c.jpg) !important') !== false && strpos($o, 'url(/i/d.jpg), url(/i/e.jpg)') !== false && strpos($o, '<p style="background-image:url(/i/p.jpg)">') !== false
+    && strpos($o, '<div style="background-image:url(/i/s.jpg)">\';</script>') !== false && strpos($o, '<!-- <div style="background-image:url(/i/k.jpg)"> -->') !== false
+    && substr_count($o, 'querySelectorAll("[data-openspeed-bg]")') === 1 && preg_match('#</script></body></html>$#', $o),
+    'backgrounds: off the list becomes data-openspeed-bg (first two included); listed, other site, relative, !important, two url(), <p> and what is not a real element stay; loader before the real </body>');
+$o2 = $lazy($c);
+$ok(substr_count($mb($o2, ['/i/top.jpg']), 'querySelectorAll("[data-openspeed-bg]")') === 1 && strpos($mb($o2, ['/i/top.jpg']), '<div class="a" data-openspeed-bg="/i/a.jpg"') !== false,
+    'backgrounds: after lazy loading (which already added the loader): the first two wait and the loader is not repeated');
+$ok($mb($c, ['/i/a.jpg', '/i/b.jpg', '/i/top.jpg']) === $c && $mb('<html><body><div style="background-image:url(/i/a.jpg)">a</div>', []) === '<html><body><div style="background-image:url(/i/a.jpg)">a</div>',
+    'backgrounds: everything listed: no change; without a real </body> (no loader): no change');
 
 $t = microtime(true);
 $read($g . ' ');

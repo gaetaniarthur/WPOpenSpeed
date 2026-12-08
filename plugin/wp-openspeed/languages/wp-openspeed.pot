@@ -481,51 +481,59 @@ msgstr ""
 msgid "(the web fonts that draw the first screen, measured by wp-openspeed-critical, at most 2, right at the start of the <head>: the text does not jump when the font arrives; costs a little of the first paint)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:499
+#: includes/class-openspeed-admin.php:498
+msgid "Defer backgrounds by measurement"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:498
+msgid "(the generator sees which inline backgrounds show on the first screen of the phone and the desktop; the others load only when they come near, the first two included, which lazy loading otherwise keeps. Needs lazy loading on.)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:500
 msgid "Never delay these scripts"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:499
+#: includes/class-openspeed-admin.php:500
 msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:501
+#: includes/class-openspeed-admin.php:502
 msgid "Never lazy load"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:501
+#: includes/class-openspeed-admin.php:502
 msgid "(one per line: class, file name or part of the tag)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:503
+#: includes/class-openspeed-admin.php:504
 msgid "Never minify these files"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:503
+#: includes/class-openspeed-admin.php:504
 msgid "(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:505
+#: includes/class-openspeed-admin.php:506
 msgid "No critical CSS on these pages"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:505
+#: includes/class-openspeed-admin.php:506
 msgid "(one per line: part of the path, such as /contact/; a line that starts and ends with # is a regular expression)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:508
+#: includes/class-openspeed-admin.php:509
 msgid "A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:509
+#: includes/class-openspeed-admin.php:510
 msgid "Save settings"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:510
+#: includes/class-openspeed-admin.php:511
 msgid "Restore the default settings?"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:510
+#: includes/class-openspeed-admin.php:511
 msgid "Restore defaults"
 msgstr ""
 

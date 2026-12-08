@@ -501,6 +501,30 @@ ok(f'<link rel="preload" href="{F}f.woff2" as="font" type="font/woff2" crossorig
 ok(0 <= b.find("data-openspeed-font") < b.find("data-openspeed-critical>"), "the font preload comes before the critical CSS")
 st, c, b = get("/?openspeed-nocritical=1")
 ok("data-openspeed-font" not in b and marker(b)["version"] == 2 and isinstance(marker(b).get("delayed"), int), "the generator's copy comes without font preloads; marker version 2 with the delayed count")
+# Measured backgrounds: the first two inline backgrounds are below the fold (the fixed rule keeps them), the third is
+# at the top (absolute position, deferred by the fixed rule).
+BGP = "/var/www/html/wp-content/mu-plugins/openspeed-test-bg.php"
+dc("sh", "-c", f"mkdir -p {CT}/img && for f in b1 b2 b3; do printf PNG > {CT}/img/$f.png; done")
+subprocess.run(["docker", "compose", "exec", "-T", "-u", "0", "cli", "sh", "-c", f"cat > {BGP} && chmod 644 {BGP}"], cwd=LAB, text=True,
+               input="<?php add_action('wp_footer', function () { if (!get_option('openspeed_test_bg')) { return; } $d = get_stylesheet_directory_uri();"
+                     " echo '<div class=\"b1\" style=\"height:100px;background-image:url(' . $d . '/img/b1.png)\">b1</div><section class=\"b2\" style=\"height:100px;background-image:url(' . $d . '/img/b2.png);color:#123\">b2</section>"
+                     "<div class=\"b3\" style=\"position:absolute;top:0;left:0;width:40px;height:40px;background-image:url(' . $d . '/img/b3.png)\">b3</div>'; }, 1);\n")
+wp("option", "update", "openspeed_test_bg", "1")
+wp("eval", "OpenSpeed::request_full_refresh('test: backgrounds');")
+st, h, _ = save(critical_css="1", measured_backgrounds="1")
+ok(msg(h) == "options", "measured backgrounds turned on in the panel")
+rc, out = preload("if-requested")
+IMG = "/wp-content/themes/openspeed-critical-test/img/"
+home = next((json.loads(x) for x in tools("sh", "-c", f"for f in {CRIT}/pages/*.json; do cat $f; echo; done").stdout.splitlines() if x.strip() and '"path":"/"' in x), {})
+ok(home.get("backgrounds") == [IMG + "b3.png"], f"generator: only the inline background on the first screen ({home.get('backgrounds')}; {out})")
+st, c, b = get("/")
+ok(f'class="b1" data-openspeed-bg="http://localhost:8090{IMG}b1.png" style="height:100px;"' in b and f'class="b2" data-openspeed-bg="http://localhost:8090{IMG}b2.png" style="height:100px;color:#123"' in b
+   and b.count('querySelectorAll("[data-openspeed-bg]")') == 1 and "data-openspeed-critical>" in b, f"the first two (below the fold) wait too; one loader; critical CSS applied ({re.findall(r'<[a-z]+ class=.b[123].[^>]*>', b)})")
+save(critical_css="1")
+st, c, b = get("/?bg=off")
+ok(f'class="b1" style="height:100px;background-image:url(http://localhost:8090{IMG}b1.png)"' in b, "measured backgrounds off: the fixed rule again (first two stay)")
+wp("option", "delete", "openspeed_test_bg")
+dc("rm", "-f", BGP, user="0")
 save(critical_css="1")
 uid = wp("user", "get", "admin", "--field=ID")
 wp("user", "meta", "update", uid, "locale", "pt_BR")

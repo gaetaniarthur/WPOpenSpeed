@@ -182,7 +182,7 @@ final class OpenSpeed_Admin {
         self::check('options');
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- checked in check()
         $new = [];
-        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js', 'critical_css', 'preload_fonts', 'image_dimensions'] as $k) {
+        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js', 'critical_css', 'preload_fonts', 'image_dimensions', 'measured_backgrounds'] as $k) {
             $new[$k] = empty($_POST[$k]) ? 0 : 1;
         }
         // phpcs:enable
@@ -495,6 +495,7 @@ final class OpenSpeed_Admin {
                         <span class="ls-small"><?php esc_html_e('(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)', 'wp-openspeed'); ?></span></p>
                     <p><label><input type="checkbox" name="critical_css" value="1" <?php checked(!empty($o['critical_css'])); ?>> <strong><?php esc_html_e('Critical CSS', 'wp-openspeed'); ?></strong> <?php esc_html_e('(the first screen shows without waiting for the full CSS; uses the critical CSS made on the server by wp-openspeed-critical; independent of minification)', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="preload_fonts" value="1" <?php checked(!empty($o['preload_fonts'])); ?>> <strong><?php esc_html_e('Preload the page fonts', 'wp-openspeed'); ?></strong> <?php esc_html_e('(the web fonts that draw the first screen, measured by wp-openspeed-critical, at most 2, right at the start of the <head>: the text does not jump when the font arrives; costs a little of the first paint)', 'wp-openspeed'); ?></label></p>
+                    <p><label><input type="checkbox" name="measured_backgrounds" value="1" <?php checked(!empty($o['measured_backgrounds'])); ?>> <strong><?php esc_html_e('Defer backgrounds by measurement', 'wp-openspeed'); ?></strong> <?php esc_html_e('(the generator sees which inline backgrounds show on the first screen of the phone and the desktop; the others load only when they come near, the first two included, which lazy loading otherwise keeps. Needs lazy loading on.)', 'wp-openspeed'); ?></label></p>
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
                         <div><p><label for="ls-delay"><strong><?php esc_html_e('Never delay these scripts', 'wp-openspeed'); ?></strong></label> <span class="ls-small"><?php esc_html_e('(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)', 'wp-openspeed'); ?></span></p>
                             <textarea id="ls-delay" name="delay_exclusions" rows="9"><?php echo esc_textarea(implode("\n", OpenSpeed::list_option('delay_exclusions'))); ?></textarea></div>
