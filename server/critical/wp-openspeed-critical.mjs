@@ -13,12 +13,18 @@
 // 400 px margin) are kept. Everything Chromium asks for comes from nginx through this process (nothing goes out to
 // the internet: other addresses are aborted and Chromium uses a dead proxy). Result: pages/<sha256(path)>.json,
 // written atomically. The plugin uses it only while the page has the same signature and the same sheets.
+//
+// Used CSS (only when the plugin asks for it in the marker): for each sheet, the rules whose selector matches some
+// element of the WHOLE page (no position filter, so it does not depend on the screen) or whose classes and ids all show
+// up in the HTML or in the code of the site's scripts (a class added by JavaScript). Written to used/<sha256 of the
+// content>.css (pages with the same reduced sheet share the file, so the browser cache still works across pages);
+// nginx serves it at /openspeed-used/. A file no page cites is removed after 48 h (a cached page may still cite it).
 import puppeteer from 'puppeteer-core';
 import postcss from 'postcss';
 import { transformSync } from 'esbuild';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
-import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, existsSync, statSync } from 'node:fs';
 
 // 2 (1.3.0): same version as the plugin (CRITICAL_VERSION). A file of another version is rebuilt.
 const VERSION = 2;
@@ -48,8 +54,12 @@ const SITE = new URL(arg.site), ORIGIN = new URL(arg.origin);
 if (SITE.pathname !== '/' || SITE.search) die('--site must be the root of the domain');
 const PAGES_DIR = `${arg.out}/pages`;
 mkdirSync(PAGES_DIR, { recursive: true, mode: 0o755 });
+const USED_DIR = `${arg.out}/used`;
+const MAX_USED = 2 * 1024 * 1024;        // a reduced sheet bigger than this: the full one stays
+const MAX_JS = 8 * 1024 * 1024;          // script text searched for classes added by JavaScript
+const KEEP_USED_MS = 48 * 3600 * 1000;
 
-const st = { pages: 0, built: 0, kept: 0, off: 0, excluded: 0, unverifiable: 0, no_sheets: 0, failures: 0, removed: 0, bytes: 0 };
+const st = { pages: 0, built: 0, kept: 0, off: 0, excluded: 0, unverifiable: 0, no_sheets: 0, failures: 0, removed: 0, bytes: 0, used_before: 0, used_after: 0, used_removed: 0 };
 const unverifiable = [];
 const errors = [];
 const log = m => console.error(`wp-openspeed-critical: ${m}`);
@@ -196,6 +206,64 @@ function criticalOf(sheet, matched, selectors, fonts) {
   return css;
 }
 
+// Used CSS: form and open states are left out of the test too (the critical CSS does not change).
+const DYNAMIC_USED = /::?(?:checked|disabled|enabled|indeterminate|default|invalid|valid|user-invalid|user-valid|in-range|out-of-range|required|optional|read-only|read-write|empty|open|closed|popover-open|modal|fullscreen|playing|paused|target-within|focus-within|focus-visible|focus)(?![\w-])(?:\([^()]*\))?/gi;
+function forTestUsed(sel) {
+  let s = forTest(sel).replace(DYNAMIC_USED, '').trim();
+  if (s === '' || /[>+~]$/.test(s)) s += ' *';
+  return s;
+}
+// Classes and ids of a selector (".a", "#b").
+const marks = sel => [...sel.matchAll(/([.#])(-?[_a-zA-Z -￿][\w -￿-]*)/g)].map(m => m[1] + m[2]);
+// The sheet with only the rules the page uses. A rule stays when one selector matches an element (states and
+// pseudo-elements left out of the test) or when its classes and ids all show up in "text" (HTML + the site's scripts).
+// @font-face and @keyframes: only those cited by what stayed. A relative url() becomes root-relative (the file is
+// served from another folder). The media stays on the <link> (the plugin only swaps the address). Returns the CSS, or
+// null when too large.
+function usedOf(sheet, used, selectors, text, keepParts) {
+  const r = sheet.root.clone();
+  const keep = s => {
+    if (keepParts.some(x => s.includes(x))) return true;   // "Always keep" in the panel
+    const t = forTestUsed(s);
+    if (used.has(selectors.get(t))) return true;
+    const m = marks(t);
+    return m.length > 0 && m.every(x => text.includes(x.slice(1)));
+  };
+  r.walkRules(x => {
+    if (inKeyframes(x)) return;
+    const ok = x.selectors.filter(keep);
+    if (!ok.length) x.remove(); else if (ok.length < x.selectors.length) x.selectors = ok;
+  });
+  const citedValues = [];
+  // Rule declarations only (the font-family inside an @font-face does not cite the face itself).
+  r.walkDecls(d => { if (d.parent?.type === 'rule' && !inKeyframes(d.parent) && (/^(font|font-family|animation|animation-name)$/i.test(d.prop) || d.prop.startsWith('--'))) citedValues.push(d.value.toLowerCase()); });
+  const cited = n => { n = n.replace(/^['"]|['"]$/g, '').trim().toLowerCase(); return n !== '' && citedValues.some(v => v.includes(n)); };
+  r.walkAtRules(a => {
+    if (/^font-face$/i.test(a.name)) { let fam = ''; a.walkDecls('font-family', d => { fam = d.value; }); if (fam && !cited(fam)) a.remove(); }
+    else if (/keyframes$/i.test(a.name)) { if (!cited(a.params)) a.remove(); }
+    else if (/^charset$/i.test(a.name)) a.remove();
+    else if (/^import$/i.test(a.name)) a.params = absolute(a.params, sheet.base);
+  });
+  let changed = true;
+  while (changed) { changed = false; r.walkAtRules(a => { if (a.nodes && a.nodes.length === 0) { a.remove(); changed = true; } }); }
+  r.walkDecls(d => { if (/url\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
+  // Not minified again: the rules stay as they are in the sheet (esbuild would rewrite custom property values, 0.3s -> .3s).
+  const css = r.toString().trim();
+  return css.length > MAX_USED ? null : css;
+}
+// Writes used/<hash>.css (atomic; the same content is the same file) and returns the hash.
+function writeUsed(css) {
+  const h = createHash('sha256').update(css).digest('hex').slice(0, 32);
+  const file = `${USED_DIR}/${h}.css`;
+  if (!existsSync(file)) {
+    mkdirSync(USED_DIR, { recursive: true, mode: 0o755 });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, css, { mode: 0o644 });
+    renameSync(tmp, file);
+  }
+  return h;
+}
+
 // ---------- Browser ----------
 const browser = await puppeteer.launch({
   executablePath: process.env.OPENSPEED_CHROME,
@@ -335,7 +403,8 @@ function firstScreenFonts() {
   return [...out];
 }
 
-async function measure(html, path, selectors, checked, delayedInHtml) {
+async function measure(html, path, selectors, checked, delayedInHtml, usedSelectors) {
+  const used = new Set();
   const matched = new Set(), fonts = new Set(), fontStart = new Map(), firstScreen = new Map(), backgrounds = new Set();
   // What a script asks for while loading (imported module, import(), inserted script or sheet, fetch, XHR) is not in
   // the HTML and the signature does not cover it. Every request of these kinds must be in the plugin's checked list.
@@ -392,6 +461,14 @@ async function measure(html, path, selectors, checked, delayedInHtml) {
         return out;
       }, [...selectors.keys()], MARGIN);
       idx.forEach(i => matched.add(i));
+      // Used CSS: the whole page (any position, any box), in the same state, before any interaction.
+      if (usedSelectors) {
+        for (const i of await pg.evaluate(sels => {
+          const out = [];
+          sels.forEach((s, i) => { try { if (document.querySelector(s)) out.push(i); } catch { out.push(i); } });
+          return out;
+        }, [...usedSelectors.keys()])) used.add(i);
+      }
       const usedSheets = await pg.evaluate(() => {
         const out = [];
         const walk = f => { if (f.href) out.push(f.href); let rs = []; try { rs = [...f.cssRules]; } catch { /* other origin */ }
@@ -421,7 +498,7 @@ async function measure(html, path, selectors, checked, delayedInHtml) {
   // cover the largest area (tie: the one requested first). Path with the query, as the CSS asks for it.
   const preload = [...fontStart].filter(([n]) => firstScreen.get(n) > 0 && new URL(n).origin === SITE.origin && /\.woff2$/i.test(new URL(n).pathname))
     .sort((a, b) => firstScreen.get(b[0]) - firstScreen.get(a[0]) || a[1] - b[1]).slice(0, 2).map(([n]) => { const u = new URL(n); return u.pathname + u.search; });
-  return { matched, fonts, preload, backgrounds: [...backgrounds].sort() };
+  return { matched, fonts, preload, backgrounds: [...backgrounds].sort(), used };
 }
 
 // Marker the plugin adds with ?openspeed-nocritical=1: <!--openspeed-critical BASE64(JSON)-->
@@ -449,11 +526,17 @@ async function processPage(path) {
   if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets) || !Number.isInteger(mk.delayed)) throw new Error('invalid marker');
   if (!mk.sheets.length) { remove(file); st.no_sheets++; return; }
   const current = readJson(file);
-  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds)) { st.kept++; return; }
+  // Used CSS asked for: a file without "used", or whose used CSS is gone from disk, is rebuilt too.
+  const withUsed = mk.used === true;
+  // "Always keep" (selector parts from the panel): when it changes, the file is rebuilt.
+  const keepParts = withUsed && Array.isArray(mk.keep) ? mk.keep.filter(x => typeof x === 'string' && x !== '' && x.length <= 100).slice(0, 50) : [];
+  const usedOk = !withUsed || (JSON.stringify(current?.used_keep ?? null) === JSON.stringify(keepParts) && Array.isArray(current?.used) && current.used.every(h => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h) && existsSync(`${USED_DIR}/${h}.css`))));
+  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
   const sheets = [];
   const selectors = new Map();
+  const usedSelectors = withUsed ? new Map() : null;
   for (const f of mk.sheets) {
     if (typeof f.href !== 'string' || typeof f.media !== 'string' || !SAFE_MEDIA.test(f.media)) throw new Error('invalid sheet in the marker');
     const url = new URL(f.href, new URL(path, SITE));
@@ -462,14 +545,17 @@ async function processPage(path) {
     const root = parseCss(c.body.toString('utf8'));
     root.walkRules(x => {
       if (inKeyframes(x)) return;
-      for (const s of x.selectors) { const t = forTest(s); if (!selectors.has(t)) selectors.set(t, selectors.size); }
+      for (const s of x.selectors) {
+        const t = forTest(s); if (!selectors.has(t)) selectors.set(t, selectors.size);
+        if (usedSelectors) { const u = forTestUsed(s); if (!usedSelectors.has(u)) usedSelectors.set(u, usedSelectors.size); }
+      }
     });
-    sheets.push({ href: f.href, media: f.media, root, base: url.href });
+    sheets.push({ href: f.href, media: f.media, root, base: url.href, size: c.body.length });
   }
   const checked = new Set([...(Array.isArray(mk.all) ? mk.all : []), ...(Array.isArray(mk.scripts) ? mk.scripts : [])]
     .map(h => { try { return new URL(h, new URL(path, SITE)).href; } catch { return ''; } }));
   let m;
-  try { m = await measure(html, path, selectors, checked, mk.delayed); }
+  try { m = await measure(html, path, selectors, checked, mk.delayed, usedSelectors); }
   catch (e) {
     if (!(e instanceof Unverifiable)) throw e;
     remove(file); st.unverifiable++; unverifiable.push(`${path}: ${e.message}`);
@@ -478,7 +564,27 @@ async function processPage(path) {
   const out = sheets.map(s => ({ href: s.href, css: criticalOf(s, m.matched, selectors, m.fonts) }));
   const total = out.reduce((n, s) => n + s.css.length, 0);
   if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
-  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out, fonts: m.preload, backgrounds: m.backgrounds });
+  const extra = {};
+  if (withUsed) {
+    // Where to look for classes added by JavaScript: the HTML (inline scripts) and the site's scripts it cites
+    // (delayed ones included, which have not run yet: data-openspeed-src).
+    let text = html;
+    for (const s of html.matchAll(/<script\b[^>]*?\s(?:data-openspeed-)?src\s*=\s*["']([^"']+)["']/gi)) {
+      if (text.length > MAX_JS) break;
+      let u; try { u = new URL(s[1].replace(/&#0?38;|&amp;/g, '&'), new URL(path, SITE)); } catch { continue; }
+      if (u.origin !== SITE.origin) continue;
+      const c = await fromSite(u.href);
+      if (c && c.status === 200) text += '\n' + c.body.toString('utf8');
+    }
+    extra.used = sheets.map(sh => {
+      const css = usedOf(sh, m.used, usedSelectors, text, keepParts);
+      if (css === null) return null;
+      st.used_before += sh.size; st.used_after += css.length;
+      return writeUsed(css);
+    });
+    extra.used_keep = keepParts;
+  }
+  write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(), sheets: out, fonts: m.preload, backgrounds: m.backgrounds, ...extra });
   st.built++; st.bytes += total;
 }
 
@@ -510,9 +616,23 @@ if (!arg.page.length) {
     if (f.endsWith('.tmp') || (f.endsWith('.json') && !valid.has(f))) { remove(`${PAGES_DIR}/${f}`); if (f.endsWith('.json')) st.removed++; }
   }
 }
+// Used CSS no page cites, older than 48 h (a cached page may still cite the previous one).
+if (!arg.page.length && existsSync(USED_DIR)) {
+  const cited = new Set();
+  for (const f of readdirSync(PAGES_DIR)) {
+    if (!f.endsWith('.json')) continue;
+    const j = readJson(`${PAGES_DIR}/${f}`);
+    if (Array.isArray(j?.used)) for (const h of j.used) if (typeof h === 'string') cited.add(`${h}.css`);
+  }
+  for (const f of readdirSync(USED_DIR)) {
+    if (cited.has(f)) continue;
+    try { if (Date.now() - statSync(`${USED_DIR}/${f}`).mtimeMs > KEEP_USED_MS) { unlinkSync(`${USED_DIR}/${f}`); st.used_removed++; } } catch { /* next */ }
+  }
+}
 write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(), complete: !arg.page.length, ...st, errors: errors.slice(0, 20), unverifiable_pages: unverifiable.slice(0, 20) });
 for (const e of errors.slice(0, 20)) log(`failed: ${e}`);
-console.log(`wp-openspeed-critical: ${st.pages} pages: ${st.built} built, ${st.kept} kept, ${st.off} off, ${st.excluded} excluded, ${st.unverifiable} unverifiable, ${st.no_sheets} without sheets, ${st.failures} failed, ${st.removed} removed; ${Math.round(st.bytes / 1024)} KB written`);
+console.log(`wp-openspeed-critical: ${st.pages} pages: ${st.built} built, ${st.kept} kept, ${st.off} off, ${st.excluded} excluded, ${st.unverifiable} unverifiable, ${st.no_sheets} without sheets, ${st.failures} failed, ${st.removed} removed; ${Math.round(st.bytes / 1024)} KB written`
+  + (st.used_before ? `; used CSS: ${Math.round(st.used_before / 1024)} -> ${Math.round(st.used_after / 1024)} KB` : ''));
 // Any failed page fails the run (exit 3, partial; 1 when none worked). The good pages are already written; the caller
 // records the failure and retries.
 process.exit(!st.failures ? 0 : st.failures === st.pages ? 1 : 3);

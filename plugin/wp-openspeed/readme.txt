@@ -19,6 +19,7 @@ WP OpenSpeed makes WordPress pages faster without adding attack surface:
 * **LCP priority**: the main image gets fetchpriority="high" and a preload per media query, so phones download only the mobile version.
 * **Missing image dimensions** (optional): width and height read from the image file when the tag lacks them, so the page does not jump while images load.
 * **Measured backgrounds** (optional, with critical CSS): inline backgrounds off the measured first screen wait until they come near, the first two included.
+* **Only the used CSS** (optional, with critical CSS): the deferred sheets become copies with only the rules the page uses. Needs the `/openspeed-used/` nginx location.
 * **Critical CSS** per page, measured on the server in a real browser (optional, needs Docker): the first screen shows without waiting for the full CSS, and a page that changed is never served with stale critical CSS.
 * **Removes the emoji script** and **limits Heartbeat**.
 * **nginx page cache panel**: purge and preload everything, refresh one page, regenerate Elementor CSS, flush the object cache, preview the optimized page. Saving a post refreshes that page, the home page and the sitemaps right away.

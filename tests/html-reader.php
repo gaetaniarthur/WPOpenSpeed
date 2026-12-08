@@ -231,6 +231,36 @@ $ok(preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $o, $mk) && json
 unset($_GET['openspeed-nocritical']);
 @unlink($cf);
 
+// ---- Used CSS ----
+$_SERVER['REQUEST_URI'] = '/used/';
+$pu = $page('<link id="s1" rel="stylesheet" href="/t/css/a.css" data-href="/x.css"><link id="s2" rel="stylesheet" href="/t/css/b.css">', '<p class="a">x</p>');
+$cf = $m('critical_file')('/used/');
+@mkdir(dirname($cf), 0777, true);
+@mkdir(OPENSPEED_DATA_DIR . '/critical/used', 0777, true);
+$h1 = str_repeat('a', 32);
+file_put_contents(OPENSPEED_DATA_DIR . "/critical/used/$h1.css", '.a{height:1px}');
+$put = fn($used) => file_put_contents($cf, json_encode(['version' => 2, 'path' => '/used/', 'signature' => $sig($pu), 'fonts' => [], 'backgrounds' => [],
+    'sheets' => [['href' => '/t/css/a.css', 'css' => '.a{color:red}'], ['href' => '/t/css/b.css', 'css' => '']], 'used' => $used]));
+$put([$h1, str_repeat('b', 32)]);
+$o = $critical($pu, ['critical_css' => 1, 'used_css' => 1]);
+$ok(strpos($o, '<link id="s1" rel="stylesheet" href="/openspeed-used/' . $h1 . '.css" data-href="/x.css" media="print"') !== false
+    && strpos($o, '<noscript><link id="s1" rel="stylesheet" href="/t/css/a.css" data-href="/x.css"></noscript>') !== false
+    && strpos($o, '<link id="s2" rel="stylesheet" href="/t/css/b.css" media="print"') !== false && substr_count($o, '/openspeed-used/') === 1,
+    'used CSS: the deferred sheet points to the used CSS (only the real href; data-href stays); <noscript> keeps the full one; a missing file: the full one');
+$ok(strpos($critical($pu, ['critical_css' => 1]), '/openspeed-used/') === false, 'used CSS: option off: no change');
+$put(['../../pages/x', 5]);
+$ok(strpos($critical($pu, ['critical_css' => 1, 'used_css' => 1]), '/openspeed-used/') === false, 'used CSS: a name that is not a hash: the full one');
+$put([$h1]);
+$o = $critical($pu, ['critical_css' => 1, 'used_css' => 1]);
+$ok(strpos($o, 'href="/openspeed-used/' . $h1 . '.css"') !== false && strpos($o, 'href="/t/css/b.css" media="print"') !== false, 'used CSS: a list shorter than the sheets: those without an item stay full');
+$_GET['openspeed-nocritical'] = '1';
+$mkr = fn($o) => preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $o, $x) ? json_decode(base64_decode($x[1]), true) : [];
+$ok(($mkr($critical($pu, ['critical_css' => 1, 'used_css' => 1]))['used'] ?? null) === true && ($mkr($critical($pu, ['critical_css' => 1, 'used_css' => 1]))['keep'] ?? null) === ['recaptcha'] && !isset($mkr($critical($pu, ['critical_css' => 1]))['used'])
+    && !isset($mkr($critical($pu, ['used_css' => 1, 'preload_fonts' => 1]))['used']), 'used CSS: the marker asks for it only with the option and the critical CSS on');
+unset($_GET['openspeed-nocritical']);
+@unlink($cf);
+@unlink(OPENSPEED_DATA_DIR . "/critical/used/$h1.css");
+
 $t = microtime(true);
 $read($g . ' ');
 $ok((microtime(true) - $t) < 1.5, sprintf('%.1f MB page read in %d ms', strlen($g) / 1048576, (microtime(true) - $t) * 1000));

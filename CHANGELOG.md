@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Only the used CSS** (optional, off by default, needs critical CSS generation and the new `/openspeed-used/`
+  location of `wp-openspeed-server.conf`): when the option is on, the generator also writes, for each deferred sheet,
+  a copy with only the rules the page uses: a selector that matches some element of the whole page (states such as
+  `:hover`, `:checked` and pseudo-elements left out of the test), or whose classes and ids all show up in the HTML or in
+  the site's scripts (classes added by JavaScript, delayed scripts included). Unused `@font-face` and `@keyframes` go.
+  Classes that a script of another site adds (the generator downloads nothing from outside) go in the new list
+  "Always keep in the used CSS" (selector parts; default `recaptcha`, for the reCAPTCHA badge); changing it rebuilds.
+  Files are named by the hash of their content (pages with the same reduced sheet share it), kept 48 h after no page
+  cites them. Once the page signature matches, the deferred `<link>` points to the copy; the `<noscript>` keeps the
+  full sheet, and a missing file falls back to it. On a real Elementor site whose sheets were already deferred by the
+  critical CSS: 35-47% less CSS (11-23 KB brotli on the first page), every element's computed style identical in 5
+  widths and 4 states, and no change in FCP, LCP or TBT, so it stays off there.
 - **Measured backgrounds** (optional, off by default, needs critical CSS generation and lazy loading): the generator
   writes down which inline backgrounds (`style="background-image:url(...)"`) show on the first screen (+400 px) of the
   phone or the desktop; once the page signature matches, every other one waits for the lazy loader, the first two

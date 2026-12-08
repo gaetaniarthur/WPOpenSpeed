@@ -12,6 +12,9 @@ final class OpenSpeed {
     const QUEUE_DIR = 'wp-openspeed';   // inside wp-content/uploads; deny it in nginx (see server/nginx)
     /** Public path of the minified copies (server/nginx serves DATA_DIR/public there). */
     const MIN_URL = '/openspeed-min/';
+    // Used CSS: selector parts that always stay. Classes added by a script of another site (the generator downloads
+    // nothing from outside, so it cannot find them in the code), such as the reCAPTCHA badge (.grecaptcha-badge).
+    const USED_KEEP = ['recaptcha'];
 
     /**
      * Scripts that must not be delayed (plain substring, or a regular expression delimited by #). These defaults keep
@@ -33,9 +36,9 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
-                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0, 'measured_backgrounds' => 0,
+                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0, 'measured_backgrounds' => 0, 'used_css' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
-                'minify_exclusions' => [], 'critical_exclusions' => [],
+                'minify_exclusions' => [], 'critical_exclusions' => [], 'used_css_keep' => self::USED_KEEP,
             ], is_array($saved) ? $saved : []);
         }
         return $o;
@@ -1332,6 +1335,12 @@ final class OpenSpeed {
             // nothing the page does not show (sheet and script addresses and a signature).
             $mk = ['version' => self::CRITICAL_VERSION, 'state' => $state, 'path' => $path, 'signature' => $sig,
                 'sheets' => array_map(static fn($x) => ['href' => $x[2], 'media' => $x[3]], $sheets)];
+            // Used CSS: the generator measures it only when the option is on (with the critical CSS, which defers the sheets).
+            if (!empty($o['used_css']) && !empty($o['critical_css'])) {
+                $mk['used'] = true;
+                // Selector parts that always stay (plain text, at most 50 of at most 100 characters).
+                $mk['keep'] = array_values(array_slice(array_filter(self::list_option('used_css_keep'), static fn($x) => is_string($x) && $x !== '' && strlen($x) <= 100), 0, 50));
+            }
             if ($bad !== null) {
                 $mk['reason'] = 'file that cannot be checked: ' . substr($bad, 0, 200);
             }
@@ -1395,6 +1404,11 @@ final class OpenSpeed {
                 $async = substr($async, 0, $a) . substr($async, $b);
             }
             $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', $async, 1);
+            // Used CSS: the deferred sheet becomes the version with only the rules the page uses (the <noscript> keeps the
+            // full one). Only a file the generator wrote and that exists (name = hash of the content).
+            if (!empty($o['used_css'])) {
+                $async = self::used_sheet($async, $j['used'][$i] ?? null);
+            }
             $new = ($css !== '' ? '<style id="' . esc_attr($id) . '" data-openspeed-critical>' . $css . '</style>' : '') . $async . '<noscript>' . $tag . '</noscript>';
             $html = substr($html, 0, $pos) . $new . substr($html, $pos + $len);
         }
@@ -1408,6 +1422,18 @@ final class OpenSpeed {
             $html = self::preload_fonts($html, $j['fonts']);
         }
         return $html;
+    }
+
+    /**
+     * Used CSS: swaps the href of the deferred sheet for /openspeed-used/<hash>.css (served by nginx from
+     * DATA_DIR/critical/used/) when the file exists. Only the first href of the tag (the reader already made sure it is
+     * a real <link>).
+     */
+    private static function used_sheet($tag, $h) {
+        if (!is_string($h) || !preg_match('#^[0-9a-f]{32}$#', $h) || self::site_base() !== '' || !is_file(self::data_dir() . '/critical/used/' . $h . '.css')) {
+            return $tag;
+        }
+        return (string) preg_replace('#(\shref\s*=\s*)(?:"[^"]*"|\'[^\']*\'|[^\s>]+)#i', '${1}"/openspeed-used/' . $h . '.css"', $tag, 1);
     }
 
     /**

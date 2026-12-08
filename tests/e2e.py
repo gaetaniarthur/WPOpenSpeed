@@ -525,6 +525,30 @@ st, c, b = get("/?bg=off")
 ok(f'class="b1" style="height:100px;background-image:url(http://localhost:8090{IMG}b1.png)"' in b, "measured backgrounds off: the fixed rule again (first two stay)")
 wp("option", "delete", "openspeed_test_bg")
 dc("rm", "-f", BGP, user="0")
+# Used CSS: the deferred sheet becomes the reduced copy the generator writes to critical/used/ (served by nginx).
+# A rule for a class a third-party script adds (kept by the default "Always keep": recaptcha) and one nothing uses.
+dc("sh", "-c", f"printf '.grecaptcha-badge{{z-index:1}}\\n.never-used{{color:red}}\\n' >> {CT}/css/site.css")
+wp("eval", "OpenSpeed::request_full_refresh('test: used css');")
+st, h, _ = save(critical_css="1", used_css="1", used_css_keep="recaptcha")   # save() posts no textarea: the list goes explicitly
+ok(msg(h) == "options", "used CSS turned on in the panel")
+st, c, b = get("/?openspeed-nocritical=1")
+ok(marker(b).get("used") is True, "the marker asks the generator for the used CSS")
+rc, out = preload("if-requested")
+home = next((json.loads(x) for x in tools("sh", "-c", f"for f in {CRIT}/pages/*.json; do cat $f; echo; done").stdout.splitlines() if x.strip() and '"path":"/"' in x), {})
+used = home.get("used") or []
+ok(len(used) == 1 and re.fullmatch(r"[0-9a-f]{32}", used[0] or "") is not None, f"generator: a used CSS file per sheet ({used}; {out[-160:]})")
+st, c, b = get("/?used=1")
+m = re.search(r"<link[^>]*href=\"(/openspeed-used/[0-9a-f]{32}\.css)\"[^>]*data-openspeed-critical-sheet>", b)
+ok(m is not None and "<noscript><link rel='stylesheet' id='t-css' href='http://localhost:8090/wp-content/themes/openspeed-critical-test/css/site.css" in b,
+   f"the deferred sheet points to the used CSS; <noscript> keeps the full one ({re.findall(r'<link[^>]*site[^>]*>', b)[:2]})")
+st, ch, cb = Session().req(m.group(1)) if m else (0, {}, "")
+ok(st == 200 and "text/css" in (ch.get("Content-Type") or ch.get("content-type") or "") and ".far{" in cb and ".top:hover{" in cb and ".tall{" in cb and "unused" not in cb and ".never-used" not in cb and ".grecaptcha-badge{" in cb,
+   f"nginx serves the used CSS: used rules (with :hover) and the always-kept recaptcha rule stay; the unused rule and @keyframes go ({st} {cb.replace(chr(10), ' ')[:600]})")
+ok(Session().req("/openspeed-used/../pages/x.json")[0] in (400, 403, 404) and Session().req("/openspeed-used/x.css")[0] == 404
+   and Session().req("/openspeed-used/" + (used[0] if used else "0" * 32) + ".json")[0] == 404, "nginx: only <32 hex>.css under /openspeed-used/")
+save(critical_css="1")
+st, c, b = get("/?used=off")
+ok("/openspeed-used/" not in b and "data-openspeed-critical>" in b, "used CSS off: the deferred sheet is the full one again")
 save(critical_css="1")
 uid = wp("user", "get", "admin", "--field=ID")
 wp("user", "meta", "update", uid, "locale", "pt_BR")
