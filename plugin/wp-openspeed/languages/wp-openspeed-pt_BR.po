@@ -344,7 +344,7 @@ msgstr "Refazer as cópias agora"
 msgid "A changed file is served as the original until it gets a new copy: nothing stale is ever served."
 msgstr "Um arquivo alterado sai como o original até ganhar cópia nova: nada desatualizado é servido."
 
-#: includes/class-openspeed-admin.php:445 includes/class-openspeed-admin.php:495
+#: includes/class-openspeed-admin.php:445 includes/class-openspeed-admin.php:496
 msgid "Critical CSS"
 msgstr "CSS crítico"
 
@@ -440,86 +440,94 @@ msgid "(banner) with high priority."
 msgstr "(banner) com prioridade alta."
 
 #: includes/class-openspeed-admin.php:490
+msgid "Add missing image dimensions"
+msgstr "Completar as medidas das imagens"
+
+#: includes/class-openspeed-admin.php:490
+msgid "(width and height read from the file when the tag lacks them, so the page does not jump when the image arrives. Check your theme sets height: auto on images.)"
+msgstr "(largura e altura lidas do arquivo quando a tag não traz, para a página não pular quando a imagem chega. Confira se o tema usa height: auto nas imagens.)"
+
+#: includes/class-openspeed-admin.php:491
 msgid "Remove the emoji script"
 msgstr "Remover o script de emoji"
 
-#: includes/class-openspeed-admin.php:491
+#: includes/class-openspeed-admin.php:492
 msgid "Limit Heartbeat"
 msgstr "Limitar o Heartbeat"
 
-#: includes/class-openspeed-admin.php:491
+#: includes/class-openspeed-admin.php:492
 msgid "(off for visitors, every 60 s in the dashboard)."
 msgstr "(desligado para visitantes, a cada 60 s no painel)."
 
-#: includes/class-openspeed-admin.php:492
+#: includes/class-openspeed-admin.php:493
 msgid "Minify CSS"
 msgstr "Minificar CSS"
 
-#: includes/class-openspeed-admin.php:493
+#: includes/class-openspeed-admin.php:494
 msgid "Minify JavaScript"
 msgstr "Minificar JavaScript"
 
-#: includes/class-openspeed-admin.php:494
+#: includes/class-openspeed-admin.php:495
 msgid "(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)"
 msgstr "(usa as cópias feitas no servidor pelo wp-openspeed-minify; sem elas, nada muda)"
 
-#: includes/class-openspeed-admin.php:495
+#: includes/class-openspeed-admin.php:496
 msgid "(the first screen shows without waiting for the full CSS; uses the critical CSS made on the server by wp-openspeed-critical; independent of minification)"
 msgstr "(a primeira tela aparece sem esperar o CSS completo; usa o CSS crítico feito no servidor pelo wp-openspeed-critical; independente da minificação)"
 
-#: includes/class-openspeed-admin.php:496
+#: includes/class-openspeed-admin.php:497
 msgid "Preload the page fonts"
 msgstr "Pré-carregar as fontes da página"
 
-#: includes/class-openspeed-admin.php:496
+#: includes/class-openspeed-admin.php:497
 msgid "(the web fonts that draw the first screen, measured by wp-openspeed-critical, at most 2, right at the start of the <head>: the text does not jump when the font arrives; costs a little of the first paint)"
 msgstr "(as fontes da web que desenham a primeira tela, medidas pelo wp-openspeed-critical, no máximo 2, logo no começo do <head>: o texto não pula quando a fonte chega; custa um pouco da primeira pintura)"
 
-#: includes/class-openspeed-admin.php:498
+#: includes/class-openspeed-admin.php:499
 msgid "Never delay these scripts"
 msgstr "Nunca adiar estes scripts"
 
-#: includes/class-openspeed-admin.php:498
+#: includes/class-openspeed-admin.php:499
 msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do endereço ou do código; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-openspeed-admin.php:500
+#: includes/class-openspeed-admin.php:501
 msgid "Never lazy load"
 msgstr "Nunca carregar tardiamente"
 
-#: includes/class-openspeed-admin.php:500
+#: includes/class-openspeed-admin.php:501
 msgid "(one per line: class, file name or part of the tag)"
 msgstr "(um por linha: classe, nome do arquivo ou parte da tag)"
 
-#: includes/class-openspeed-admin.php:502
+#: includes/class-openspeed-admin.php:503
 msgid "Never minify these files"
 msgstr "Nunca minificar estes arquivos"
 
-#: includes/class-openspeed-admin.php:502
+#: includes/class-openspeed-admin.php:503
 msgid "(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do caminho, como wp-content/themes/meu-tema/style.css; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-openspeed-admin.php:504
+#: includes/class-openspeed-admin.php:505
 msgid "No critical CSS on these pages"
 msgstr "Sem CSS crítico nestas páginas"
 
-#: includes/class-openspeed-admin.php:504
+#: includes/class-openspeed-admin.php:505
 msgid "(one per line: part of the path, such as /contact/; a line that starts and ends with # is a regular expression)"
 msgstr "(um por linha: parte do caminho, como /contato/; linha que começa e termina com # é expressão regular)"
 
-#: includes/class-openspeed-admin.php:507
+#: includes/class-openspeed-admin.php:508
 msgid "A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh."
 msgstr "Um script também pode ficar de fora com o atributo data-openspeed-nodelay, uma tag link ou script pode pular a minificação com data-openspeed-nominify, e um link de folha de estilo pode ficar sem CSS crítico com data-openspeed-nocritical. Salvar pede uma renovação completa do cache."
 
-#: includes/class-openspeed-admin.php:508
+#: includes/class-openspeed-admin.php:509
 msgid "Save settings"
 msgstr "Salvar configurações"
 
-#: includes/class-openspeed-admin.php:509
+#: includes/class-openspeed-admin.php:510
 msgid "Restore the default settings?"
 msgstr "Restaurar as configurações padrão?"
 
-#: includes/class-openspeed-admin.php:509
+#: includes/class-openspeed-admin.php:510
 msgid "Restore defaults"
 msgstr "Restaurar padrão"
 

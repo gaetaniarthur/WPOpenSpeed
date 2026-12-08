@@ -342,7 +342,7 @@ msgstr ""
 msgid "A changed file is served as the original until it gets a new copy: nothing stale is ever served."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:445 includes/class-openspeed-admin.php:495
+#: includes/class-openspeed-admin.php:445 includes/class-openspeed-admin.php:496
 msgid "Critical CSS"
 msgstr ""
 
@@ -438,86 +438,94 @@ msgid "(banner) with high priority."
 msgstr ""
 
 #: includes/class-openspeed-admin.php:490
+msgid "Add missing image dimensions"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:490
+msgid "(width and height read from the file when the tag lacks them, so the page does not jump when the image arrives. Check your theme sets height: auto on images.)"
+msgstr ""
+
+#: includes/class-openspeed-admin.php:491
 msgid "Remove the emoji script"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:491
+#: includes/class-openspeed-admin.php:492
 msgid "Limit Heartbeat"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:491
+#: includes/class-openspeed-admin.php:492
 msgid "(off for visitors, every 60 s in the dashboard)."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:492
+#: includes/class-openspeed-admin.php:493
 msgid "Minify CSS"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:493
+#: includes/class-openspeed-admin.php:494
 msgid "Minify JavaScript"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:494
+#: includes/class-openspeed-admin.php:495
 msgid "(uses the copies made on the server by wp-openspeed-minify; without them, nothing changes)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:495
+#: includes/class-openspeed-admin.php:496
 msgid "(the first screen shows without waiting for the full CSS; uses the critical CSS made on the server by wp-openspeed-critical; independent of minification)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:496
+#: includes/class-openspeed-admin.php:497
 msgid "Preload the page fonts"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:496
+#: includes/class-openspeed-admin.php:497
 msgid "(the web fonts that draw the first screen, measured by wp-openspeed-critical, at most 2, right at the start of the <head>: the text does not jump when the font arrives; costs a little of the first paint)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:498
+#: includes/class-openspeed-admin.php:499
 msgid "Never delay these scripts"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:498
+#: includes/class-openspeed-admin.php:499
 msgid "(one per line: part of the address or of the code; a line that starts and ends with # is a regular expression)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:500
+#: includes/class-openspeed-admin.php:501
 msgid "Never lazy load"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:500
+#: includes/class-openspeed-admin.php:501
 msgid "(one per line: class, file name or part of the tag)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:502
+#: includes/class-openspeed-admin.php:503
 msgid "Never minify these files"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:502
+#: includes/class-openspeed-admin.php:503
 msgid "(one per line: part of the path, such as wp-content/themes/my-theme/style.css; a line that starts and ends with # is a regular expression)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:504
+#: includes/class-openspeed-admin.php:505
 msgid "No critical CSS on these pages"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:504
+#: includes/class-openspeed-admin.php:505
 msgid "(one per line: part of the path, such as /contact/; a line that starts and ends with # is a regular expression)"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:507
+#: includes/class-openspeed-admin.php:508
 msgid "A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh."
 msgstr ""
 
-#: includes/class-openspeed-admin.php:508
+#: includes/class-openspeed-admin.php:509
 msgid "Save settings"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:509
+#: includes/class-openspeed-admin.php:510
 msgid "Restore the default settings?"
 msgstr ""
 
-#: includes/class-openspeed-admin.php:509
+#: includes/class-openspeed-admin.php:510
 msgid "Restore defaults"
 msgstr ""
 

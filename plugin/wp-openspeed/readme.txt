@@ -17,6 +17,7 @@ WP OpenSpeed makes WordPress pages faster without adding attack surface:
 * **Delay JavaScript** until the first visitor interaction (keyboard, mouse, touch, scroll). Scripts keep their order, run once, and code that waits for DOMContentLoaded, load or jQuery ready still runs. Tag managers run last.
 * **Lazy load** images, iframes and inline backgrounds with native browser features. The first two images, hidden iframes and your exclusions load normally.
 * **LCP priority**: the main image gets fetchpriority="high" and a preload per media query, so phones download only the mobile version.
+* **Missing image dimensions** (optional): width and height read from the image file when the tag lacks them, so the page does not jump while images load.
 * **Critical CSS** per page, measured on the server in a real browser (optional, needs Docker): the first screen shows without waiting for the full CSS, and a page that changed is never served with stale critical CSS.
 * **Removes the emoji script** and **limits Heartbeat**.
 * **nginx page cache panel**: purge and preload everything, refresh one page, regenerate Elementor CSS, flush the object cache, preview the optimized page. Saving a post refreshes that page, the home page and the sitemaps right away.

@@ -1,6 +1,6 @@
 <?php
 // Unit tests of the HTML reader (1.3.0) and of everything that edits the page through it: critical CSS sheets, page
-// files, signature, generator marker, script delay, lazy loading / LCP preload, inline backgrounds and font preload.
+// files, signature, generator marker, script delay, lazy loading / LCP preload, inline backgrounds, font preload and missing image dimensions.
 // No WordPress needed: a few stubs below. Usage: php tests/html-reader.php   (exit 1 when a case fails)
 $root = sys_get_temp_dir() . '/openspeed-reader-' . getmypid();
 @mkdir("$root/t/css", 0777, true);
@@ -143,6 +143,37 @@ $o = $lazy($page('', '<picture><source media="(max-width:767px)" srcset="/m.jpg?
 $ok(strpos($o, 'href="/m.jpg?w=400&amp;q=80"') !== false && strpos($o, 'href="/p.jpg?w=800&amp;q=80"') !== false && strpos($o, 'data-openspeed-bg="/3.jpg?w=800&amp;q=80"') !== false
     && strpos($o, '&amp;amp;') === false, 'URL with &amp; (CDN, resizing): preload and deferred background not escaped twice (esc_attr as in WordPress)');
 
+// ---- Missing image dimensions ----
+@mkdir("$root/t/i", 0777, true);
+$png = fn($w, $h) => "\x89PNG\r\n\x1a\n" . pack('N', 13) . 'IHDR' . pack('NN', $w, $h) . "\x08\x06\x00\x00\x00" . pack('N', 0) . pack('N', 0) . 'IEND' . pack('N', 0);
+file_put_contents("$root/t/i/a.png", $png(800, 600));
+file_put_contents("$root/t/i/b c.png", $png(30, 10));
+file_put_contents("$root/t/i/g.gif", 'GIF89a' . pack('vv', 64, 32) . str_repeat("\0", 20));
+file_put_contents("$root/t/i/x.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>');
+file_put_contents("$root/t/i/bad.png", 'not an image');
+$dim = $m('image_dimensions');
+$o = $dim($page('', '<img src="/t/i/a.png" alt="a"><img width="400" src="https://site.test/t/i/a.png"><img height="150" src="/t/i/a.png"><IMG SRC="/t/i/g.gif">'
+    . '<img src="/t/i/a.png?v=1&amp;x=2"><img src="/t/i/b%20c.png"><img src=/t/i/a.png>'));
+$ok(strpos($o, '<img width="800" height="600" src="/t/i/a.png" alt="a">') !== false && strpos($o, '<img height="300" width="400" src="https://site.test/t/i/a.png">') !== false
+    && strpos($o, '<img width="200" height="150" src="/t/i/a.png">') !== false && strpos($o, '<IMG width="64" height="32" SRC="/t/i/g.gif">') !== false
+    && strpos($o, '<img width="800" height="600" src="/t/i/a.png?v=1&amp;x=2">') !== false && strpos($o, '<img width="30" height="10" src="/t/i/b%20c.png">') !== false
+    && strpos($o, '<img width="800" height="600" src=/t/i/a.png>') !== false,
+    'dimensions: none in the tag gets the file ones; with one, the other from the ratio (png, gif, query, %20, unquoted, uppercase)');
+$c = $page('', '<img width="10" height="5" src="/t/i/a.png"><img width="100%" src="/t/i/a.png"><img height="auto" src="/t/i/a.png"><img src="https://other.test/t/i/a.png">'
+    . '<img src="//other.test/t/i/a.png"><img src="https://site.test:8443/t/i/a.png"><img src="data:image/png;base64,iVBORw0KGgo="><img src="/t/i/x.svg"><img src="/t/i/bad.png">'
+    . '<img src="/t/i/missing.png"><img src="/t/../t/i/a.png"><img src="/t/i/%2e%2e/i/a.png"><img src="t/i/a.png"><img src="/t/i/a.png%00.png"><img src="javascript:/t/i/a.png">'
+    . '<img src="/t/i/lazy.png" data-src="/t/i/a.png"><img src="/t/i/a.png" data-lazy-src="/t/i/a.png"><img srcset="/t/i/a.png 1x"><img>'
+    . '<picture><source media="(max-width:767px)" srcset="/t/i/b%20c.png"><img src="/t/i/a.png"></picture>'
+    . '<script>var s=\'<img src="/t/i/a.png">\';</script><!-- <img src="/t/i/a.png"> --><div title="<img src=/t/i/a.png>"></div>'
+    . '<template><img src="/t/i/a.png"></template><svg><image href="/t/i/a.png"/></svg><noscript><img src="/t/i/a.png"></noscript>');
+$ok($dim($c) === $c, 'dimensions: left alone: both present, not a whole number, external or other port, data:, svg, not an image, missing, "..", relative, NUL, JS lazy loading, art direction and what is not a real element');
+$o = $dim($page('', '<picture><source type="image/webp" srcset="/t/i/a.webp"><img src="/t/i/a.png"></picture><picture><source media="(min-width:1px)" srcset="/t/i/a.png"><img src="/t/i/a.png"></picture><img src="/t/i/g.gif">'));
+$ok(strpos($o, '<source type="image/webp" srcset="/t/i/a.webp"><img width="800" height="600" src="/t/i/a.png"></picture><picture><source media="(min-width:1px)" srcset="/t/i/a.png"><img src="/t/i/a.png"></picture><img width="64" height="32" src="/t/i/g.gif">') !== false,
+    'dimensions: a <picture> with type only gets them; with <source media> not; after </picture> they apply again');
+$o = $lazy($dim($page('', '<img src="/t/i/a.png" loading="lazy"><img src="/t/i/g.gif"><img src="/t/i/a.png">')));
+$ok(strpos($o, '<img fetchpriority="high" width="800" height="600" src="/t/i/a.png">') !== false && strpos($o, '<img width="64" height="32" src="/t/i/g.gif">') !== false
+    && strpos($o, '<img loading="lazy" decoding="async" width="800" height="600" src="/t/i/a.png">') !== false, 'dimensions: together with lazy loading and the first image priority');
+
 $t = microtime(true);
 $read($g . ' ');
 $ok((microtime(true) - $t) < 1.5, sprintf('%.1f MB page read in %d ms', strlen($g) / 1048576, (microtime(true) - $t) * 1000));
@@ -150,6 +181,7 @@ $ok((microtime(true) - $t) < 1.5, sprintf('%.1f MB page read in %d ms', strlen($
 array_map('unlink', glob("$root/t/*/*"));
 @rmdir("$root/t/css");
 @rmdir("$root/t/f");
+@rmdir("$root/t/i");
 @rmdir("$root/t");
 @rmdir($root);
 echo "failures: $fails\n";

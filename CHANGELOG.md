@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Missing image dimensions** (optional, off by default): a real `<img>` without `width`/`height` gets them from the
+  file on disk (`getimagesize`, header only), so the browser reserves the box before the image arrives (CLS). With one
+  of the two in the tag, the other comes from the file's ratio. Only files of this site (same host and port, no `..`),
+  jpg/png/gif/webp/avif. Left alone: a value that is not a whole number (`100%`, `auto`), data:, external and SVG
+  sources, JavaScript lazy loading (`data-src`, `data-srcset`, `data-lazy-src`), an `<img>` in a `<picture>` with
+  `<source media>` (art direction) and anything that is not a real element. Check that the theme sets
+  `height: auto` on images (most do), or a resized image would keep the file's height.
+
 ## 1.3.0
 
 - **Security: an HTML reader instead of regular expressions.** Every change the plugin makes to a page (critical CSS

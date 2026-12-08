@@ -33,7 +33,7 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
-                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0,
+                'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
                 'minify_exclusions' => [], 'critical_exclusions' => [],
             ], is_array($saved) ? $saved : []);
@@ -116,7 +116,11 @@ final class OpenSpeed {
         $original = $html;
         try {
             $o = self::options();
-            if (!empty($o['lazyload']) || !empty($o['preload_lcp'])) {
+            // Before lazy loading, which rewrites the start of <img> tags.
+            if (!empty($o['image_dimensions'])) {
+                $html = self::image_dimensions($html);
+            }
+            if (is_string($html) && (!empty($o['lazyload']) || !empty($o['preload_lcp']))) {
                 $html = self::lazy_and_lcp($html);
             }
             // Before the script delay, which renames src to data-openspeed-src.
@@ -712,6 +716,94 @@ final class OpenSpeed {
     // the content hash. Otherwise, the original. Each version has its hash in the file name; old ones stay 48 h.
 
     /** DATA_DIR as WordPress sees it (read only). Override with OPENSPEED_DATA_DIR in wp-config.php. */
+    /**
+     * Fills in the width/height that real <img> tags lack, read from the file on disk (getimagesize reads only the
+     * header), so the browser reserves the box before the image arrives (CLS). Files of this site only (site_rel: same
+     * host and port, no ".."), jpg/png/gif/webp/avif. With one of the two in the tag (a whole number), the other comes
+     * from the file's ratio. Left alone: both present, a value that is not a whole number ("100%", "auto"), data:,
+     * external or SVG sources, JavaScript lazy loading (data-src, data-srcset, data-lazy-src: src is a placeholder), an
+     * <img> of a <picture> with <source media> (art direction: the ratio changes with the screen) and anything that is
+     * not a real element (script string, comment, attribute, <template>, svg).
+     */
+    private static function image_dimensions($html) {
+        $d = self::read_html($html);
+        if ($d === null) {
+            return $html;
+        }
+        $edits = [];
+        $picture = 0;
+        $art = false;
+        foreach ($d['tags'] as $t) {
+            if (!$t['r']) {
+                continue;
+            }
+            if ($t['n'] === 'picture') {
+                $picture = $t['x'] ? max(0, $picture - 1) : $picture + 1;
+                if ($picture === 0) {
+                    $art = false;
+                }
+                continue;
+            }
+            if ($t['x']) {
+                continue;
+            }
+            if ($t['n'] === 'source' && $picture > 0 && trim($t['a']['media'][3] ?? '') !== '') {
+                $art = true;
+                continue;
+            }
+            if ($t['n'] !== 'img' || ($picture > 0 && $art)) {
+                continue;
+            }
+            $hasW = isset($t['a']['width']);
+            $hasH = isset($t['a']['height']);
+            if (($hasW && $hasH) || isset($t['a']['data-src']) || isset($t['a']['data-srcset']) || isset($t['a']['data-lazy-src'])) {
+                continue;
+            }
+            $size = self::image_size($t['a']['src'][3] ?? '');
+            if ($size === null) {
+                continue;
+            }
+            [$w, $h] = $size;
+            if ($hasW || $hasH) {
+                $v = trim($t['a'][$hasW ? 'width' : 'height'][3]);
+                if (!preg_match('#^[0-9]{1,5}$#', $v) || (int) $v < 1) {
+                    continue;
+                }
+                $add = $hasW ? ' height="' . max(1, (int) round($v * $h / $w)) . '"' : ' width="' . max(1, (int) round($v * $w / $h)) . '"';
+            } else {
+                $add = ' width="' . $w . '" height="' . $h . '"';
+            }
+            $edits[] = [$t['i'] + 4, 0, $add];
+        }
+        return $edits ? self::apply_edits($html, $edits) : $html;
+    }
+
+    /** [width, height] of an image of this site on disk, or null. Cached for the request. */
+    private static function image_size($src) {
+        static $memo = [];
+        $src = trim((string) $src);
+        if ($src === '' || strlen($src) > 2048) {
+            return null;
+        }
+        if (array_key_exists($src, $memo)) {
+            return $memo[$src];
+        }
+        $memo[$src] = null;
+        $p = wp_parse_url($src);
+        if (!is_array($p) || empty($p['path']) || (isset($p['scheme']) && !in_array(strtolower($p['scheme']), ['http', 'https'], true))) {
+            return null;
+        }
+        $rel = self::site_rel($p);
+        if ($rel === null || !preg_match('#\.(jpe?g|png|gif|webp|avif)$#i', $rel)) {
+            return null;
+        }
+        $i = @getimagesize(ABSPATH . $rel); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a missing or broken file just leaves the tag alone
+        if (!is_array($i) || (int) $i[0] < 1 || (int) $i[1] < 1) {
+            return null;
+        }
+        return $memo[$src] = [(int) $i[0], (int) $i[1]];
+    }
+
     public static function data_dir() {
         return defined('OPENSPEED_DATA_DIR') ? rtrim((string) OPENSPEED_DATA_DIR, '/') : '/var/lib/wp-openspeed';
     }

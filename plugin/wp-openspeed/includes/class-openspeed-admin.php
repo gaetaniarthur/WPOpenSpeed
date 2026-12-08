@@ -182,7 +182,7 @@ final class OpenSpeed_Admin {
         self::check('options');
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- checked in check()
         $new = [];
-        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js', 'critical_css', 'preload_fonts'] as $k) {
+        foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js', 'critical_css', 'preload_fonts', 'image_dimensions'] as $k) {
             $new[$k] = empty($_POST[$k]) ? 0 : 1;
         }
         // phpcs:enable
@@ -487,6 +487,7 @@ final class OpenSpeed_Admin {
                     <p><label><input type="checkbox" name="delay_js" value="1" <?php checked(!empty($o['delay_js'])); ?>> <strong><?php esc_html_e('Delay JavaScript', 'wp-openspeed'); ?></strong> <?php esc_html_e('until the first visitor interaction. Largest gain on mobile.', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="lazyload" value="1" <?php checked(!empty($o['lazyload'])); ?>> <strong><?php esc_html_e('Lazy load', 'wp-openspeed'); ?></strong> <?php esc_html_e('images, iframes and backgrounds (the first 2 images and the exclusions load normally).', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="preload_lcp" value="1" <?php checked(!empty($o['preload_lcp'])); ?>> <strong><?php esc_html_e('Preload the main image', 'wp-openspeed'); ?></strong> <?php esc_html_e('(banner) with high priority.', 'wp-openspeed'); ?></label></p>
+                    <p><label><input type="checkbox" name="image_dimensions" value="1" <?php checked(!empty($o['image_dimensions'])); ?>> <strong><?php esc_html_e('Add missing image dimensions', 'wp-openspeed'); ?></strong> <?php esc_html_e('(width and height read from the file when the tag lacks them, so the page does not jump when the image arrives. Check your theme sets height: auto on images.)', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="remove_emoji" value="1" <?php checked(!empty($o['remove_emoji'])); ?>> <strong><?php esc_html_e('Remove the emoji script', 'wp-openspeed'); ?></strong></label></p>
                     <p><label><input type="checkbox" name="limit_heartbeat" value="1" <?php checked(!empty($o['limit_heartbeat'])); ?>> <strong><?php esc_html_e('Limit Heartbeat', 'wp-openspeed'); ?></strong> <?php esc_html_e('(off for visitors, every 60 s in the dashboard).', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="minify_css" value="1" <?php checked(!empty($o['minify_css'])); ?>> <strong><?php esc_html_e('Minify CSS', 'wp-openspeed'); ?></strong></label>

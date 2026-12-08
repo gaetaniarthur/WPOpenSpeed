@@ -234,6 +234,24 @@ ok(msg(h) == "defaults" and wp("option", "get", "openspeed_options") == "", "res
 st, c, b = get("/sample/?x=2")
 ok('type="text/openspeed-delayed"' in b, "defaults delay scripts again")
 
+# missing image dimensions (off by default)
+dc("sh", "-c", "mkdir -p /var/www/html/wp-content/uploads/openspeed-dim && php -r '$p=\"\\x89PNG\\r\\n\\x1a\\n\".pack(\"N\",13).\"IHDR\".pack(\"NN\",640,360).\"\\x08\\x06\\0\\0\\0\".pack(\"N\",0).pack(\"N\",0).\"IEND\".pack(\"N\",0); file_put_contents(\"/var/www/html/wp-content/uploads/openspeed-dim/w.png\",$p);'")
+DIM_BODY = ('<img class="skip-lazy" src="/wp-content/uploads/openspeed-dim/w.png" alt="w"><img width="320" src="/wp-content/uploads/openspeed-dim/w.png" alt="h">'
+            '<img src="https://elsewhere.example/w.png" alt="x"><img width="10" height="10" src="/wp-content/uploads/openspeed-dim/w.png" alt="k">')
+wp("post", "create", "--post_type=page", "--post_status=publish", "--post_title=Dimensions", "--post_name=dimensions-test", f"--post_content={DIM_BODY}")
+st, c, b = get("/dimensions-test/?x=1")
+ok(st == 200 and 'width="640"' not in b and 'height="160"' not in b, "image dimensions off by default")
+st, h, _ = save(image_dimensions="1")
+st, c, b = get("/dimensions-test/?x=2")
+def tag(alt):
+    m = re.search(r'<img[^>]*alt="' + alt + r'"[^>]*>', b)
+    return m.group(0) if m else ""
+ok('width="640"' in tag("w") and 'height="360"' in tag("w") and 'width="320"' in tag("h") and 'height="180"' in tag("h")
+   and tag("x") != "" and "width=" not in tag("x") and "height=" not in tag("x") and tag("k").count("width=") == 1 and 'height="10"' in tag("k"), "image dimensions: missing ones read from the file, the other from the ratio, external and complete tags left alone")
+st, h, _ = adm.req(link(adm.req(PANEL)[2], "defaults"))
+wp("post", "delete", wp("post", "list", "--post_type=page", "--name=dimensions-test", "--field=ID"), "--force")
+dc("rm", "-rf", "/var/www/html/wp-content/uploads/openspeed-dim")
+
 # preview and off switches
 st, _, b = adm.req("/sample/?openspeed-preview=1")
 ok('type="text/openspeed-delayed"' in b, "admin preview shows the optimized page")
