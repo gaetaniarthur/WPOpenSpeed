@@ -1332,7 +1332,8 @@ final class OpenSpeed {
             return $html;
         }
         [$files, $bad] = self::page_files($html);
-        $state = empty($o['critical_css']) && empty($o['preload_fonts']) && (empty($o['measured_backgrounds']) || empty($o['lazyload'])) && empty($o['preconnect']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
+        $origins_only = empty($o['critical_css']) && empty($o['preload_fonts']) && (empty($o['measured_backgrounds']) || empty($o['lazyload']));
+        $state = $origins_only && empty($o['preconnect']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
             : ($bad !== null ? 'unverifiable' : 'on'));
         $sig = self::critical_signature($sheets, $files, $html);
         if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
@@ -1349,6 +1350,7 @@ final class OpenSpeed {
             // Preconnect: the generator records the third-party origins only when the option is on.
             if (!empty($o['preconnect'])) {
                 $mk['preconnect'] = true;
+                if ($origins_only) { $mk['origins_only'] = true; }
             }
             if ($bad !== null) {
                 $mk['reason'] = 'file that cannot be checked: ' . substr($bad, 0, 200);
@@ -1371,23 +1373,31 @@ final class OpenSpeed {
             }
             return self::apply_edits($html, $edits);
         }
-        if ($state !== 'on' || !$sheets) {
+        if (($state !== 'on' || !$sheets) && (empty($o['preconnect']) || !in_array($state, ['on', 'unverifiable'], true))) {
             return $html;
         }
         $file = self::critical_file($path);
         $j = @is_readable($file) && @filesize($file) < 1048576 ? json_decode((string) @file_get_contents($file), true) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.PHP.NoSilencedErrors.Discouraged -- local file
         if (!is_array($j) || ($j['version'] ?? 0) !== self::CRITICAL_VERSION || ($j['path'] ?? null) !== $path
-            || !is_array($j['sheets'] ?? null)) {
+            || (empty($j['origins_only']) && !is_array($j['sheets'] ?? null))) {
             // A file of another version (after an update): a new generation is requested, as for a changed page.
             if (is_array($j) && ($j['version'] ?? 0) !== self::CRITICAL_VERSION) {
                 self::request_critical_refresh($path);
             }
             return $html;
         }
-        if (!hash_equals($sig, (string) ($j['signature'] ?? '')) || count($j['sheets']) !== count($sheets)) {
+        if (!hash_equals($sig, (string) ($j['signature'] ?? ''))) {
             // The page changed since the generation: served without critical CSS, and a request is ALWAYS recorded
             // (no edit is lost). The preload job turns the requests into a full refresh, which rebuilds only the pages
             // that changed, at most once every CRITICAL_INTERVAL (a page that changes on every load never becomes a loop).
+            self::request_critical_refresh($path);
+            return $html;
+        }
+        if (!empty($j['origins_only']) || $state !== 'on' || !$sheets) {
+            return !empty($o['preconnect']) && is_array($j['origins'] ?? null)
+                ? self::preconnect($html, $j['origins']) : $html;
+        }
+        if (count($j['sheets']) !== count($sheets)) {
             self::request_critical_refresh($path);
             return $html;
         }
@@ -1437,6 +1447,25 @@ final class OpenSpeed {
         return $html;
     }
 
+    private static function preconnect_origin($url) {
+        if (!is_string($url) || !preg_match('~\\A(https?)://(\\[[0-9a-f:.]+\\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?/?\\z~i', $url, $m)) {
+            return null;
+        }
+        $scheme = strtolower($m[1]);
+        $host = strtolower($m[2]);
+        if ($host[0] === '[') {
+            $ip = substr($host, 1, -1);
+            if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) { return null; }
+            $host = '[' . inet_ntop(inet_pton($ip)) . ']';
+        } elseif (filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) === false) {
+            return null;
+        }
+        $port = isset($m[3]) ? (int) $m[3] : null;
+        if ($port !== null && ($port < 1 || $port > 65535)) { return null; }
+        $default = $scheme === 'https' ? 443 : 80;
+        return $scheme . '://' . $host . ($port !== null && $port !== $default ? ':' . $port : '');
+    }
+
     /**
      * Up to 4 <link rel="preconnect"> right after the real <meta charset>, for the third-party origins the generator saw
      * the page request before any interaction (most requested first; "crossorigin" when the origin serves fonts). Only a
@@ -1449,24 +1478,25 @@ final class OpenSpeed {
             return $html;
         }
         $have = [];
+        $scheme = wp_parse_url(home_url(), PHP_URL_SCHEME);
+        $own = self::preconnect_origin(home_url('/'));
         foreach (self::head_links($d, $hr) as $t) {
-            if (self::has_token($t['a']['rel'][3] ?? '', 'preconnect')) {
-                $have[strtolower(rtrim((string) ($t['a']['href'][3] ?? ''), '/'))] = true;
-            }
+            if (!self::has_token($t['a']['rel'][3] ?? '', 'preconnect')) { continue; }
+            $href = trim($t['a']['href'][3] ?? '');
+            $origin = self::preconnect_origin(substr($href, 0, 2) === '//' ? $scheme . ':' . $href : $href);
+            $anonymous = isset($t['a']['crossorigin']) && strtolower($t['a']['crossorigin'][3] ?? '') !== 'use-credentials';
+            if ($origin !== null) { $have[$origin][(int) $anonymous] = true; }
         }
-        $own = strtolower((string) wp_parse_url(home_url(), PHP_URL_SCHEME) . '://' . wp_parse_url(home_url(), PHP_URL_HOST) . (wp_parse_url(home_url(), PHP_URL_PORT) ? ':' . wp_parse_url(home_url(), PHP_URL_PORT) : ''));
         $links = '';
         $n = 0;
-        foreach ($origins as $x) {
-            $o = is_array($x) ? ($x[0] ?? null) : null;
-            if (!is_string($o) || !preg_match('#^https?://[a-z0-9.-]{1,253}(?::[0-9]{1,5})?$#', $o) || $o === $own || isset($have[$o])) {
-                continue;
-            }
-            $links .= '<link rel="preconnect" href="' . esc_attr($o) . '"' . (!empty($x[1]) ? ' crossorigin' : '') . ' data-openspeed-preconnect>';
-            $have[$o] = true;
-            if (++$n >= 4) {
-                break;
-            }
+        foreach ($origins as $entry) {
+            if (!is_array($entry) || !is_bool($entry[1] ?? null)) { continue; }
+            $origin = self::preconnect_origin($entry[0] ?? null);
+            $anonymous = $entry[1];
+            if ($origin === null || $origin === $own || isset($have[$origin][(int) $anonymous])) { continue; }
+            $links .= '<link rel="preconnect" href="' . esc_attr($origin) . '"' . ($anonymous ? ' crossorigin' : '') . ' data-openspeed-preconnect>';
+            $have[$origin][(int) $anonymous] = true;
+            if (++$n >= 4) { break; }
         }
         if ($links === '') {
             return $html;
@@ -1489,20 +1519,112 @@ final class OpenSpeed {
      * Nothing with data saver or 2G. Before the real </body>; without one, nothing changes.
      */
     private static function preload_links($html) {
-        $d = self::read_html($html);
         $end = null;
-        foreach ($d['tags'] as $t) {
-            if ($t['n'] === 'body' && $t['x'] && $t['r']) {
-                $end = $t['i'];
-                break;
+        $tags = self::read_html($html)['tags'];
+        foreach ($tags as $t) {
+            if (!$t['r']) { continue; }
+            if (!$t['x'] && $t['n'] === 'script' && isset($t['a']['data-openspeed-prefetch'])) { return $html; }
+            if ($t['x'] && $t['n'] === 'body') { $end = $t['i']; break; }
+        }
+        if ($end === null) { return $html; }
+        $urls = [wp_login_url(), wp_logout_url()];
+        if (function_exists('wc_get_page_permalink')) {
+            foreach (['cart', 'checkout', 'myaccount'] as $page) { $urls[] = wc_get_page_permalink($page); }
+        }
+        $blocked = [];
+        foreach ((array) apply_filters('openspeed_prefetch_excluded_paths', $urls) as $url) {
+            if (!is_string($url)) { continue; }
+            $path = rtrim(rawurldecode((string) wp_parse_url($url, PHP_URL_PATH)), '/');
+            // A login plugin may give anonymous pages a private login path. Publish only its digest.
+            if ($path !== '' && $path[0] === '/' && !preg_match('~/wp-login\.php$~i', $path)) {
+                $blocked[] = strtolower($path);
             }
         }
-        if ($end === null || strpos($html, 'data-openspeed-prefetch') !== false) {
-            return $html;
+        $paths = array_map(static fn($path) => hash('sha256', $path), array_unique($blocked));
+        $attrs = $paths ? ' data-exclude-hashes="' . esc_attr(wp_json_encode(array_values($paths))) . '"' : '';
+        if ($paths && wp_parse_url(home_url(), PHP_URL_SCHEME) === 'http') {
+            // On plain HTTP, Web Crypto may be unavailable. Only offer visible, checked paths.
+            $allowed = [];
+            $directory = preg_replace('~[^/]*$~', '', (string) wp_parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH));
+            foreach ($tags as $t) {
+                if (!$t['r'] || $t['x'] || $t['n'] !== 'a') { continue; }
+                $href = $t['a']['href'][3] ?? '';
+                $path = wp_parse_url($href, PHP_URL_PATH);
+                if (!is_string($path) || $path === '') { continue; }
+                $path = $path[0] === '/' ? $path : $directory . $path;
+                $path = strtolower(rtrim(rawurldecode($path), '/'));
+                foreach ($blocked as $prefix) {
+                    if ($path === $prefix || strpos($path, $prefix . '/') === 0) { continue 2; }
+                }
+                $allowed[$path] = true;
+            }
+            $attrs .= ' data-allowed-paths="' . esc_attr(wp_json_encode(array_keys($allowed), JSON_HEX_AMP | JSON_HEX_QUOT | JSON_HEX_APOS | JSON_HEX_TAG)) . '"';
         }
-        return substr($html, 0, $end) . self::PREFETCH_SCRIPT . substr($html, $end);
+        $nonce = apply_filters('openspeed_prefetch_nonce', '');
+        if (is_string($nonce) && $nonce !== '') { $attrs .= ' nonce="' . esc_attr($nonce) . '"'; }
+        $script = substr_replace(self::PREFETCH_SCRIPT, $attrs, strlen('<script'), 0);
+        return substr_replace($html, $script, $end, 0);
     }
-    const PREFETCH_SCRIPT = '<script data-openspeed-nodelay data-openspeed-prefetch>(function(){var c=navigator.connection;if(c&&(c.saveData||/2g/.test(c.effectiveType||"")))return;var f={},n=0,o=location.origin,t;function ok(a){if(!a||!a.href||a.origin!==o||a.search||a.hasAttribute("download")||a.hasAttribute("data-openspeed-noprefetch")||(a.target&&a.target!=="_self"))return!1;var u=a.href.split("#")[0];if(u===location.href.split("#")[0]||/\/wp-(?:admin|login)|logout|\/feed\/?$|\.(?:pdf|zip|rar|jpe?g|png|gif|webp|avif|svg|mp4|webm|mp3|xml|txt|docx?|xlsx?)$|carrinho|cart|checkout|finalizar-compra|minha-conta|my-account/i.test(a.pathname))return!1;return u}function go(u){if(f[u]||n>=20)return;f[u]=1;n++;var l=document.createElement("link");l.rel="prefetch";l.href=u;document.head.appendChild(l)}function target(e){return e.target&&e.target.closest?ok(e.target.closest("a")):!1}document.addEventListener("mouseover",function(e){var u=target(e);clearTimeout(t);if(u)t=setTimeout(function(){go(u)},65)},{passive:!0});document.addEventListener("mouseout",function(){clearTimeout(t)},{passive:!0});document.addEventListener("touchstart",function(e){var u=target(e);if(u)go(u)},{passive:!0})})();</script>';
+
+    const PREFETCH_SCRIPT = <<<'JS'
+<script data-openspeed-nodelay data-openspeed-prefetch>(function () {
+    const connection = navigator.connection;
+    if (connection && (connection.saveData || /2g/.test(connection.effectiveType))) return;
+
+    const script = document.currentScript;
+    const excluded = new Set(JSON.parse(script.getAttribute('data-exclude-hashes') || '[]'));
+    const allowed = new Set(JSON.parse(script.getAttribute('data-allowed-paths') || '[]'));
+    const seen = new Set();
+    let timer;
+    function destination(link) {
+        if (!link || !/^https?:$/.test(link.protocol) || link.origin !== location.origin || link.search ||
+            link.hasAttribute('download') || link.hasAttribute('data-openspeed-noprefetch') || link.relList.contains('nofollow')) return;
+        const base = document.querySelector('base[target]');
+        if ((link.target || (base && base.target) || '_self').toLowerCase() !== '_self') return;
+        let path;
+        try { path = decodeURIComponent(link.pathname).replace(/\/+$/, ''); } catch { return; }
+        if (/(?:^|\/)(?:wp-admin|wp-login\.php|logout|customer-logout|sair|feed|cart|carrinho|panier|checkout|finalizar-compra|conta|minha-conta|my-account)(?:\/|$)/i.test(path) ||
+            /\/[^/]*\.[^/]+$/.test(path)) return;
+        const url = link.href.split('#')[0];
+        if (url !== location.href.split('#')[0]) return url;
+    }
+    async function excludedPath(pathname) {
+        if (!excluded.size) return false;
+        const path = decodeURIComponent(pathname).replace(/[A-Z]/g, c => c.toLowerCase()).replace(/\/+$/, '');
+        if (!window.crypto || !crypto.subtle) return !allowed.has(path);
+        const parts = path.split('/');
+        const encoder = new TextEncoder();
+        let prefix = '';
+        for (const part of parts.slice(1)) {
+            prefix += '/' + part;
+            const digest = await crypto.subtle.digest('SHA-256', encoder.encode(prefix));
+            const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+            if (excluded.has(hex)) return true;
+        }
+        return false;
+    }
+    async function prefetch(link) {
+        const url = destination(link);
+        if (!url || seen.has(url) || seen.size >= 20) return;
+        if (await excludedPath(link.pathname) || destination(link) !== url || seen.has(url) || seen.size >= 20) return;
+        seen.add(url);
+        const hint = document.createElement('link');
+        hint.rel = 'prefetch';
+        hint.href = url;
+        document.head.appendChild(hint);
+    }
+    function anchor(event) { return event.target.closest && event.target.closest('a[href]'); }
+    function hover(event) {
+        clearTimeout(timer);
+        const link = anchor(event);
+        if (link && seen.size < 20) timer = setTimeout(() => prefetch(link), 65);
+    }
+    document.addEventListener('mouseover', hover, {passive: true});
+    document.addEventListener('mousemove', hover, {passive: true});
+    document.addEventListener('mouseout', () => clearTimeout(timer), {passive: true});
+    document.addEventListener('touchstart', event => prefetch(anchor(event)), {passive: true});
+})();</script>
+JS;
 
     /**
      * Used CSS: swaps the href of the deferred sheet for /openspeed-used/<hash>.css (served by nginx from

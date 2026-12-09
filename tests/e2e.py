@@ -582,6 +582,25 @@ ok(b.count("data-openspeed-prefetch") == 1 and re.search(r"data-openspeed-prefet
 save(critical_css="1")
 st, c, b = get("/?pc=off")
 ok("data-openspeed-preconnect" not in b and "data-openspeed-prefetch" not in b, "both off: no preconnect, no prefetch script")
+# Inline-only and external CSS must still allow hints, without a usable critical CSS record.
+pc_template = f"{CT}/pc-template.php"
+fixture = '''<!doctype html><html><head><style>p{color:green}</style>
+<?php if (get_option('openspeed_test_pc') === 'cdn') : ?><link rel="stylesheet" href="https://css.example.invalid/theme.css"><?php endif; ?>
+</head><body><p>x</p><iframe src="https://embed.example.invalid/frame"></iframe></body></html>'''
+subprocess.run(["docker", "compose", "exec", "-T", "cli", "sh", "-c", f"cat > {pc_template}"],
+               cwd=LAB, text=True, input=fixture, check=True)
+dc("cp", f"{CT}/index.php", f"{CT}/pc-original.php")
+dc("cp", pc_template, f"{CT}/index.php")
+time.sleep(3)  # wp-config's opcache revalidation interval also applies to theme templates
+save(critical_css="1", preconnect="1")
+for mode in ("inline", "cdn"):
+    wp("option", "update", "openspeed_test_pc", mode)
+    result = tools(*CRIT_BIN, "generate", "--page=/")
+    st, c, body = get("/?pc=" + mode)
+    ok(result.returncode == 0 and 'href="https://embed.example.invalid" data-openspeed-preconnect' in body
+       and 'data-openspeed-critical>' not in body, f"preconnect with {mode} CSS: measure the iframe, keep the full styles")
+dc("mv", f"{CT}/pc-original.php", f"{CT}/index.php")
+time.sleep(3)
 wp("option", "delete", "openspeed_test_pc")
 dc("rm", "-f", PCP, user="0")
 save(critical_css="1")

@@ -15,10 +15,13 @@ function add_action(...$a) {}
 function add_filter(...$a) {}
 function remove_action(...$a) {}
 function remove_filter(...$a) {}
+function wp_login_url() { return home_url('/entrar/'); }
+function wp_logout_url() { return home_url('/terminar/'); }
+function apply_filters($name, $value) { return $GLOBALS['test_filters'][$name] ?? $value; }
 function get_option($k, $d = false) { return $d; }
 function wp_parse_url($u, $c = -1) { return parse_url($u, $c); }
 function wp_json_encode($v, $f = 0) { return json_encode($v, $f); }
-function home_url($p = '') { return HOME . $p; }
+function home_url($p = '') { return ($GLOBALS['test_home'] ?? HOME) . $p; }
 function site_url($p = '') { return HOME . $p; }
 function esc_attr($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8', false); } // like WordPress: an existing &amp; is not escaped again
 function wp_unslash($v) { return $v; }
@@ -307,6 +310,33 @@ $ok(preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $mkp, $x) && ($j
     && preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $critical($pp, ['critical_css' => 1]), $y) && !isset(json_decode(base64_decode($y[1]), true)['preconnect']),
     'preconnect: the marker asks for the third-party origins only with the option on');
 unset($_GET['openspeed-nocritical']);
+
+$with_comment = $pl($page('', '<!-- data-openspeed-prefetch -->'));
+$ok(strpos($with_comment, '</script></body>') !== false && $pl($with_comment) === $with_comment, 'a comment containing the attribute still allows exactly one script');
+$GLOBALS['test_filters']['openspeed_prefetch_nonce'] = 'nonce-for-test';
+$nonce_html = $pl($page('', ''));
+$ok(strpos($nonce_html, 'nonce="nonce-for-test"') !== false && strpos($nonce_html, '/terminar/') === false
+    && strpos($nonce_html, hash('sha256', '/terminar')) !== false, 'CSP nonce and login exclusion without exposing the address');
+unset($GLOBALS['test_filters']);
+$GLOBALS['test_home'] = 'http://site.test';
+$http = $pl($page('', '<a href="/public/">p</a><a href="/terminar/sub/">q</a>'));
+preg_match('/ data-allowed-paths="([^"]*)"/', $http, $allow);
+$ok(json_decode(html_entity_decode($allow[1] ?? '', ENT_QUOTES), true) === ['/public'],
+    'plain HTTP fallback only includes the checked public path');
+unset($GLOBALS['test_home']);
+$hints = $pc($page('<link rel="preconnect" href="//font.test:443">', ''), [
+    ['https://site.test:443', false], ['https://font.test', true], ['https://font.test', false],
+    ['https://invalid.test:99999', true], ['https://[::1]:8443', false], ['https://xn--bcher-kva.test', false],
+]);
+$ok(substr_count($hints, 'data-openspeed-preconnect') === 3 && strpos($hints, 'href="https://font.test" crossorigin') !== false
+    && strpos($hints, 'https://[::1]:8443') !== false && strpos($hints, 'https://xn--bcher-kva.test') !== false
+    && strpos($hints, 'invalid.test') === false && strpos($hints, 'site.test') === false, 'canonical origin, valid port, IPv6 and anonymous mode for fonts');
+$external = $page($A . '<link rel="stylesheet" href="https://cdn.test/theme.css">', '<p>x</p>');
+file_put_contents($cf, json_encode(['version' => 2, 'path' => '/pc/', 'signature' => $sig($external),
+    'origins_only' => true, 'origins' => [['https://cdn.test', false]]]));
+$out = $m('critical')($external, ['preconnect' => 1, 'critical_css' => 1]);
+$ok(strpos($out, 'data-openspeed-preconnect') !== false && strpos($out, 'href="/t/css/a.css">') !== false
+    && strpos($out, 'data-openspeed-critical>') === false && $m('critical')($external, ['critical_css' => 1]) === $external, 'external sheet: an origins-only record can only produce preconnect hints');
 @unlink($cf);
 
 $t = microtime(true);

@@ -419,6 +419,13 @@ function firstScreenFonts() {
   return [...out];
 }
 
+async function checkDelayed(pg, delayedInHtml) {
+  // No delayed script may have run during the measurement (it would be the state after the interaction).
+  // How many there are, the plugin counts in the marker (real scripts only; text and <template> do not count).
+  const left = await pg.evaluate(t => document.querySelectorAll(`script[type="${t}"]`).length, DELAYED);
+  if (left !== delayedInHtml) throw new Error(`delayed scripts ran during the measurement (${delayedInHtml - left})`);
+}
+
 async function measure(html, path, selectors, checked, delayedInHtml, usedSelectors, withOrigins) {
   // Preconnect: third-party origins requested before any interaction (how many times; whether a request was a font).
   const origins = new Map();
@@ -447,7 +454,7 @@ async function measure(html, path, selectors, checked, delayedInHtml, usedSelect
           const u = req.url();
           if (u.startsWith('data:')) return req.continue();
           if (CHECKED_TYPES.has(req.resourceType()) && !req.isNavigationRequest()) requested.push(u);
-          if (withOrigins && !req.isNavigationRequest() && /^https?:/i.test(u)) {
+          if (withOrigins && !(req.isNavigationRequest() && req.frame() === pg.mainFrame()) && /^https?:/i.test(u)) {
             const o = new URL(u).origin;
             if (o !== SITE.origin) { const a = origins.get(o) || [0, false]; origins.set(o, [a[0] + 1, a[1] || req.resourceType() === 'font']); }
           }
@@ -463,6 +470,10 @@ async function measure(html, path, selectors, checked, delayedInHtml, usedSelect
       await pg.goto(new URL(path, SITE).href, { waitUntil: 'networkidle0', timeout: 60000 });
       await pg.evaluate(() => document.fonts.ready);
       await sleep(300);
+      if (checked === null) {
+        await checkDelayed(pg, delayedInHtml);
+        continue;
+      }
       const idx = await pg.evaluate((sels, margin) => {
         scrollTo(0, 0);
         const H = innerHeight + margin, seen = new Map();
@@ -502,10 +513,7 @@ async function measure(html, path, selectors, checked, delayedInHtml, usedSelect
       if (odd) throw new Unverifiable(`sheet used in the browser and not checked by the plugin: ${odd.slice(0, 160)}`);
       const req = requested.find(u => !checked.has(u));
       if (req) throw new Unverifiable(`file requested while loading and not checked by the plugin: ${req.slice(0, 160)}`);
-      // No delayed script may have run during the measurement (it would be the state after the interaction).
-      // How many there are, the plugin counts in the marker (real scripts only; text and <template> do not count).
-      const left = await pg.evaluate(t => document.querySelectorAll(`script[type="${t}"]`).length, DELAYED);
-      if (left !== delayedInHtml) throw new Error(`delayed scripts ran during the measurement (${delayedInHtml - left})`);
+      await checkDelayed(pg, delayedInHtml);
       for (const [u, a] of await pg.evaluate(firstScreenFonts)) firstScreen.set(u, (firstScreen.get(u) || 0) + a);
       for (const u of await pg.evaluate(firstScreenBackgrounds, vp.height + MARGIN)) backgrounds.add(u);
       const names = await pg.evaluate(() => performance.getEntriesByType('resource').map(e => [e.name, e.startTime]).filter(([n]) => /\.(woff2?|ttf|otf|eot)(\?|#|$)/i.test(n)));
@@ -539,7 +547,7 @@ async function processPage(path) {
   const html = r.body.toString('utf8');
   const mk = marker(html);
   if (!mk || mk.version !== VERSION || typeof mk.state !== 'string') throw new Error('page without the plugin marker (WP OpenSpeed inactive or not 1.3?)');
-  if (mk.state !== 'on') {
+  if (mk.state !== 'on' && !(mk.preconnect === true && mk.state === 'unverifiable')) {
     remove(file);
     // A sheet that cannot be checked (CSS served by PHP, third party, with @import): no critical CSS.
     if (mk.state === 'unverifiable') { st.unverifiable++; unverifiable.push(`${path}: ${String(mk.reason || '').slice(0, 160)}`); }
@@ -547,8 +555,20 @@ async function processPage(path) {
     return;
   }
   if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets) || !Number.isInteger(mk.delayed)) throw new Error('invalid marker');
-  if (!mk.sheets.length) { remove(file); st.no_sheets++; return; }
+  if (!mk.sheets.length && mk.preconnect !== true) { remove(file); st.no_sheets++; return; }
   const current = readJson(file);
+  async function writeOriginsOnly() {
+    const result = await measure(html, path, null, null, mk.delayed, null, true);
+    write(file, { version: VERSION, path, signature: mk.signature, generated: new Date().toISOString(),
+      origins_only: true, origins_version: 2, origins: result.origins });
+    st.built++;
+  }
+  if (mk.preconnect === true && (mk.origins_only === true || mk.state === 'unverifiable' || !mk.sheets.length)) {
+    if (!arg.force && current?.version === VERSION && current.path === path && current.signature === mk.signature
+      && current.origins_version === 2 && Array.isArray(current.origins)) { st.kept++; return; }
+    await writeOriginsOnly();
+    return;
+  }
   // Used CSS asked for: a file without "used", or whose used CSS is gone from disk, is rebuilt too.
   const withUsed = mk.used === true;
   if (withUsed && usedStats.used_before === undefined) Object.assign(usedStats, { used_before: 0, used_after: 0, used_removed: 0 });
@@ -559,7 +579,7 @@ async function processPage(path) {
     && Array.isArray(current.used) && current.used.length === mk.sheets.length
     && current.used.every(h => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h) && existsSync(`${USED_DIR}/${h}.css`))));
   if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk
-    && (mk.preconnect !== true || Array.isArray(current.origins))) { st.kept++; return; }
+    && (mk.preconnect !== true || (current.origins_version === 2 && Array.isArray(current.origins)))) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
   const sheets = [];
@@ -586,6 +606,7 @@ async function processPage(path) {
   try { m = await measure(html, path, selectors, checked, mk.delayed, usedSelectors, mk.preconnect === true); }
   catch (e) {
     if (!(e instanceof Unverifiable)) throw e;
+    if (mk.preconnect === true) { await writeOriginsOnly(); return; }
     remove(file); st.unverifiable++; unverifiable.push(`${path}: ${e.message}`);
     return;
   }
@@ -594,7 +615,7 @@ async function processPage(path) {
   if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
   const extra = {};
   // Third-party origins for the preconnect (only with the option on).
-  if (mk.preconnect === true) extra.origins = m.origins;
+  if (mk.preconnect === true) { extra.origins_version = 2; extra.origins = m.origins; }
   if (withUsed) {
     // Where to look for classes added by JavaScript: the HTML (inline scripts) and the site's scripts it cites
     // (delayed ones included, which have not run yet: data-openspeed-src).
