@@ -233,7 +233,8 @@ minificadas ou CSS usado tem limite de 24 h, porque os arquivos podem ser removi
 ```
 
 4. Crie um token com **Zone → Cache Purge → Purge**, **Include → Specific zone**, apenas nesta zona. Configure
-   `OPENSPEED_CF_TOKEN` no `wp-config.php` ou carregue a constante de um arquivo fora do webroot. Informe o ID da
+   `OPENSPEED_CF_TOKEN` como constante no `wp-config.php` ou como variável de ambiente do container do PHP
+   (ex.: Docker ou Coolify); a constante tem prioridade. Informe o ID da
    zona e o TTL no painel e ligue a opção. O plugin nunca edita regras da Cloudflare. [Regras](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/),
    [permissão](https://developers.cloudflare.com/cache/guides/invalidate-cache/),
    [purge por URL](https://developers.cloudflare.com/cache/how-to/purge-cache/purge-by-single-file/).

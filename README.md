@@ -285,8 +285,8 @@ HTML referencing minified copies or used CSS is capped at 24 hours because those
 ```
 
 4. In **My Profile → API Tokens → Create Token → Custom token**, grant **Zone → Cache Purge → Purge** for **Include →
-   Specific zone** and select only this zone. Set `OPENSPEED_CF_TOKEN` in `wp-config.php` or load the constant from
-   outside the document root. Enter the zone ID and TTL in the plugin panel, then enable the option. The plugin never
+   Specific zone** and select only this zone. Set `OPENSPEED_CF_TOKEN` as a constant in `wp-config.php` or as an environment
+   variable of the PHP container (e.g. Docker or Coolify); the constant wins. Enter the zone ID and TTL in the plugin panel, then enable the option. The plugin never
    manages your Cloudflare rules. [Cache Rules settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/),
    [token permissions](https://developers.cloudflare.com/cache/guides/invalidate-cache/),
    [purge by URL](https://developers.cloudflare.com/cache/how-to/purge-cache/purge-by-single-file/).
@@ -326,7 +326,7 @@ Also check a signed-in visit reaches the origin and an edit causes a new `MISS` 
 | `OPENSPEED_REFRESH_BASE` | `http://127.0.0.1` | Where PHP reaches nginx from the server. |
 | `OPENSPEED_CACHE_HEADER` | `X-OpenSpeed-Cache` | Response header with the cache status (`HIT`, `MISS`, `BYPASS`...). |
 | `OPENSPEED_DATA_DIR` | `/var/lib/wp-openspeed` | Where WordPress reads the preload job state and the minified copies (read only). |
-| `OPENSPEED_CF_TOKEN` | Unset | Zone-scoped token for the optional Cloudflare HTML cache. |
+| `OPENSPEED_CF_TOKEN` | Unset | Zone-scoped token for the optional Cloudflare HTML cache (constant or environment variable). |
 | `OPENSPEED_DISABLE` | `false` | Emergency switch: no HTML optimization (the panel keeps working). |
 
 | Filter / attribute | |

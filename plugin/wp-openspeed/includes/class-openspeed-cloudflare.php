@@ -30,7 +30,9 @@ final class OpenSpeed_Cloudflare {
     }
 
     private static function token() {
-        $value = defined('OPENSPEED_CF_TOKEN') ? OPENSPEED_CF_TOKEN : '';
+        // wp-config constant first, then the environment variable (e.g. set in Docker/Coolify).
+        $value = defined('OPENSPEED_CF_TOKEN') ? OPENSPEED_CF_TOKEN : getenv('OPENSPEED_CF_TOKEN');
+        $value = is_string($value) ? trim($value) : '';
         return is_string($value) && preg_match('/\A[A-Za-z0-9_-]+\z/', $value) ? $value : '';
     }
 
