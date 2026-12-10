@@ -219,6 +219,105 @@ sudo wp-openspeed-critical prepare                                      # DATA_D
   Paint on a throttled mobile Lighthouse run, with pixel-identical first screens.
 - WordPress in a subfolder keeps the full CSS (only the root of the domain is supported).
 
+### 6. Cloudflare HTML cache (optional)
+
+Optional and off by default. nginx keeps the origin cache and passes through the browser's `max-age=0` and the
+edge TTL (`s-maxage` plus `Cloudflare-CDN-Cache-Control`). The default edge TTL is 30 days (60–2,592,000 seconds).
+HTML referencing minified copies or used CSS is capped at 24 hours because those files can be retired after 48 hours.
+
+1. Install the updated nginx snippets (requires `http_auth_request`) and reload nginx. PHP and nginx must share the
+   uploads filesystem. If you changed the uploads or WordPress document path, update the private queue location
+   **and** the `auth_request` URI together. Configure a working WP-Cron. Use the canonical WordPress hostname over
+   HTTPS and redirect HTTP and aliases to it.
+2. In Cloudflare **Caching → Cache Rules → Create rule → Edit expression**, use the following (replace the hostname).
+   Choose **Eligible for cache**. Set **Edge TTL** to **Use cache-control header if present, bypass cache if not** and
+   **Browser TTL** to **Respect origin**. Keep the default cache key and leave **Status Code TTL** unset.
+
+```text
+(http.host eq "www.example.com" and ssl
+  and lower(http.request.uri.path.extension) in {"" "html" "htm"})
+```
+
+3. Add the following rule **after** the HTML rule and any **Cache Everything** rule. Choose **Bypass cache**. Add the
+   actual paths of a renamed login or store pages, and any routes personalized by session, currency, language, or
+   third-party authentication. All cookies bypass HTML caching, including `wordpress_logged_in_*`, `wp-postpass_*`,
+   `comment_author_*`, `woocommerce_*` and `wp_woocommerce_session_*`. All query strings bypass it, including
+   `?s=`, `preview=`, `rest_route=` and tracking parameters.
+
+```text
+(http.host eq "www.example.com" and (
+  http.request.uri.path wildcard "*/wp-admin"
+  or http.request.uri.path wildcard "*/wp-admin/*"
+  or http.request.uri.path wildcard "*/wp-login.php*"
+  or http.request.uri.path wildcard "*/wp-json"
+  or http.request.uri.path wildcard "*/wp-json/*"
+  or http.request.uri.path wildcard "*/xmlrpc.php*"
+  or http.request.uri.path wildcard "*/wp-cron.php*"
+  or http.request.uri.path wildcard "*/feed"
+  or http.request.uri.path wildcard "*/feed/*"
+  or http.request.uri.path wildcard "*/cart"
+  or http.request.uri.path wildcard "*/cart/*"
+  or http.request.uri.path wildcard "*/checkout"
+  or http.request.uri.path wildcard "*/checkout/*"
+  or http.request.uri.path wildcard "*/my-account"
+  or http.request.uri.path wildcard "*/my-account/*"
+  or (
+    lower(http.request.uri.path.extension) in {"" "html" "htm" "php"}
+    and (
+      not ssl
+      or http.request.uri.query ne ""
+      or http.cookie ne ""
+      or has_key(http.request.headers, "authorization")
+      or has_key(http.request.headers, "origin")
+      or has_key(http.request.headers, "range")
+      or has_key(http.request.headers, "x-http-method-override")
+      or has_key(http.request.headers, "x-http-method")
+      or has_key(http.request.headers, "x-method-override")
+      or has_key(http.request.headers, "x-forwarded-host")
+      or has_key(http.request.headers, "x-host")
+      or has_key(http.request.headers, "x-forwarded-scheme")
+      or has_key(http.request.headers, "x-original-url")
+      or has_key(http.request.headers, "x-rewrite-url")
+      or has_key(http.request.headers, "forwarded")
+    )
+  )
+))
+```
+
+4. In **My Profile → API Tokens → Create Token → Custom token**, grant **Zone → Cache Purge → Purge** for **Include →
+   Specific zone** and select only this zone. Set `OPENSPEED_CF_TOKEN` in `wp-config.php` or load the constant from
+   outside the document root. Enter the zone ID and TTL in the plugin panel, then enable the option. The plugin never
+   manages your Cloudflare rules. [Cache Rules settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/),
+   [token permissions](https://developers.cloudflare.com/cache/guides/invalidate-cache/),
+   [purge by URL](https://developers.cloudflare.com/cache/how-to/purge-cache/purge-by-single-file/).
+
+Only complete canonical public HTML with a 200 response can opt in. GET and HEAD with no cookies or authorization
+are eligible. Admin, login, REST, search, preview, feeds, embeds, date archives, errors, non-public posts, cart,
+checkout, accounts, protected posts, pagination above page five and multipage post continuations are excluded.
+Responses declaring `DONOTCACHEPAGE`, starting a session, setting a cookie, using restrictive cache headers or
+varying by a header other than Accept-Encoding are excluded, as are recognizable HTML and CSP nonces. For other
+anonymous personalization, add the path to the Cloudflare bypass rule and return false from `openspeed_cf_public_html`.
+
+Publishing, editing, scheduling, unpublishing and trashing queue the post, home, posts index, affected archives,
+their first five pages and feeds. Comment approval/removal queues the post. The worker also discovers new atomic
+critical CSS records, with no network call from the generator. Path-based languages keep their path.
+`openspeed_refresh_urls` can add site-specific translated archive URLs. Settings, theme, menu, widget and
+Elementor CSS changes queue a zone purge. The panel button also purges the zone, including its assets and other hosts.
+
+WP-Cron switches the nginx cache generation before sending an API request. The origin is then refilled normally.
+Calls are rate-limited and retry with backoff. The panel shows the last result and time. An outage can leave copies
+at the edge until the TTL. For urgent removal, bypass caching and purge in the Cloudflare dashboard. When disabling,
+wait for the purge to succeed and remove the eligibility rule. One HTML response already in flight can race a purge.
+
+Measure before and after with repeated GETs (same connection origin, no cookies or query). Expect a `MISS` after
+invalidation, then `cf-cache-status: HIT` and lower median TTFB:
+
+```sh
+curl -sS -o /dev/null -D - -w 'TTFB: %{time_starttransfer}\n' https://www.example.com/
+```
+
+Also check a signed-in visit reaches the origin and an edit causes a new `MISS` followed by the updated content.
+
 ## Configuration
 
 | Constant (`wp-config.php`) | Default | |
@@ -227,6 +326,7 @@ sudo wp-openspeed-critical prepare                                      # DATA_D
 | `OPENSPEED_REFRESH_BASE` | `http://127.0.0.1` | Where PHP reaches nginx from the server. |
 | `OPENSPEED_CACHE_HEADER` | `X-OpenSpeed-Cache` | Response header with the cache status (`HIT`, `MISS`, `BYPASS`...). |
 | `OPENSPEED_DATA_DIR` | `/var/lib/wp-openspeed` | Where WordPress reads the preload job state and the minified copies (read only). |
+| `OPENSPEED_CF_TOKEN` | Unset | Zone-scoped token for the optional Cloudflare HTML cache. |
 | `OPENSPEED_DISABLE` | `false` | Emergency switch: no HTML optimization (the panel keeps working). |
 
 | Filter / attribute | |

@@ -24,6 +24,7 @@ WP OpenSpeed makes WordPress pages faster without adding attack surface:
 * **Preconnect** (optional): the server generator measures up to four origins for preconnect, including on pages with inline or third-party CSS.
 * **Critical CSS** per page, measured on the server in a real browser (optional, needs Docker): the first screen shows without waiting for the full CSS, and a page that changed is never served with stale critical CSS.
 * **Removes the emoji script** and **limits Heartbeat**.
+* **Cloudflare HTML cache** (optional, off by default): edge caching for public HTML with browser revalidation and automatic origin-first purge. Follow the project README to set the Cloudflare Cache Rules and configure OPENSPEED_CF_TOKEN.
 * **nginx page cache panel**: purge and preload everything, refresh one page, regenerate Elementor CSS, flush the object cache, preview the optimized page. Saving a post refreshes that page, the home page and the sitemaps right away.
 
 Design rule: **no public route, no AJAX action, no file download, no code written to disk.** The page cache lives in nginx (fastcgi_cache), outside PHP. A full refresh is a request file that a server job (systemd timer) picks up. The refresh secret never reaches PHP.

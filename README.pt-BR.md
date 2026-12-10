@@ -169,6 +169,90 @@ sudo wp-openspeed-critical prepare                                           # D
   mais rápidos no Lighthouse de celular com rede e CPU limitadas, com a primeira tela idêntica pixel a pixel.
 - WordPress em subpasta fica com o CSS completo (só a raiz do domínio é suportada).
 
+### 6. Cache do HTML na Cloudflare (opcional)
+
+Opcional e desligado por padrão. O navegador recebe `max-age=0`. O nginx mantém seu cache e repassa o TTL da borda
+em `s-maxage` e `Cloudflare-CDN-Cache-Control`. O padrão é 30 dias (60–2.592.000 segundos). HTML que cita cópias
+minificadas ou CSS usado tem limite de 24 h, porque os arquivos podem ser removidos depois de 48 h.
+
+1. Instale os snippets nginx atualizados (módulo `http_auth_request`). PHP e nginx precisam compartilhar os uploads.
+   Se o caminho mudar, ajuste a pasta privada e a URI de `auth_request`. Confira o WP-Cron e use o hostname canônico
+   do WordPress em HTTPS, com redirecionamento de HTTP e aliases.
+2. Em **Caching → Cache Rules → Create rule → Edit expression**, crie a regra abaixo e substitua o hostname.
+   Use **Eligible for cache** e **Edge TTL → Use cache-control header if present, bypass cache if not**. Use
+   **Browser TTL → Respect origin**, com a chave de cache padrão e sem forçar TTL por código de status.
+
+```text
+(http.host eq "www.example.com" and ssl
+  and lower(http.request.uri.path.extension) in {"" "html" "htm"})
+```
+
+3. Cadastre a regra abaixo depois da regra HTML e de qualquer **Cache Everything**, com **Bypass cache**. Acrescente
+   os caminhos reais de login renomeado, carrinho, checkout e conta, além de rotas personalizadas. Ela cobre todos os
+   cookies, incluindo `wordpress_logged_in_*`, `wp-postpass_*`, `comment_author_*`, `woocommerce_*`,
+   `wp_woocommerce_session_*` e sessão. Cobre todas as queries, inclusive `?s=`, `preview=` e `rest_route=`.
+
+```text
+(http.host eq "www.example.com" and (
+  http.request.uri.path wildcard "*/wp-admin"
+  or http.request.uri.path wildcard "*/wp-admin/*"
+  or http.request.uri.path wildcard "*/wp-login.php*"
+  or http.request.uri.path wildcard "*/wp-json"
+  or http.request.uri.path wildcard "*/wp-json/*"
+  or http.request.uri.path wildcard "*/xmlrpc.php*"
+  or http.request.uri.path wildcard "*/wp-cron.php*"
+  or http.request.uri.path wildcard "*/feed"
+  or http.request.uri.path wildcard "*/feed/*"
+  or http.request.uri.path wildcard "*/cart"
+  or http.request.uri.path wildcard "*/cart/*"
+  or http.request.uri.path wildcard "*/checkout"
+  or http.request.uri.path wildcard "*/checkout/*"
+  or http.request.uri.path wildcard "*/my-account"
+  or http.request.uri.path wildcard "*/my-account/*"
+  or (
+    lower(http.request.uri.path.extension) in {"" "html" "htm" "php"}
+    and (
+      not ssl
+      or http.request.uri.query ne ""
+      or http.cookie ne ""
+      or has_key(http.request.headers, "authorization")
+      or has_key(http.request.headers, "origin")
+      or has_key(http.request.headers, "range")
+      or has_key(http.request.headers, "x-http-method-override")
+      or has_key(http.request.headers, "x-http-method")
+      or has_key(http.request.headers, "x-method-override")
+      or has_key(http.request.headers, "x-forwarded-host")
+      or has_key(http.request.headers, "x-host")
+      or has_key(http.request.headers, "x-forwarded-scheme")
+      or has_key(http.request.headers, "x-original-url")
+      or has_key(http.request.headers, "x-rewrite-url")
+      or has_key(http.request.headers, "forwarded")
+    )
+  )
+))
+```
+
+4. Crie um token com **Zone → Cache Purge → Purge**, **Include → Specific zone**, apenas nesta zona. Configure
+   `OPENSPEED_CF_TOKEN` no `wp-config.php` ou carregue a constante de um arquivo fora do webroot. Informe o ID da
+   zona e o TTL no painel e ligue a opção. O plugin nunca edita regras da Cloudflare. [Regras](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/),
+   [permissão](https://developers.cloudflare.com/cache/guides/invalidate-cache/),
+   [purge por URL](https://developers.cloudflare.com/cache/how-to/purge-cache/purge-by-single-file/).
+
+A borda recebe apenas HTML público canônico, completo e com 200 em GET/HEAD sem cookies ou autorização. Admin,
+login, REST, busca, preview, feeds, embeds, arquivos de data, erros, posts não públicos, carrinho, checkout, conta,
+posts protegidos e paginação acima de 5 ficam fora. O plugin também exclui sessão, Set-Cookie, DONOTCACHEPAGE,
+controle de cache restritivo, Vary personalizado e nonces detectáveis no HTML ou CSP. Para personalização anônima
+da aplicação, exclua a rota na regra e devolva false em `openspeed_cf_public_html`.
+
+Editar ou publicar invalida post, home, índice de posts, arquivos, RSS e paginação até 5. Aprovação ou remoção de
+comentário invalida o post. O WP-Cron lê os JSONs do crítico e troca a geração do nginx antes da API. Idioma por
+caminho é preservado, e `openspeed_refresh_urls` permite incluir endereços traduzidos. Tema, Elementor, opções, menu
+e widget pedem purge da zona inteira. O botão também limpa os estáticos e outros hosts da zona.
+
+Compare medianas de TTFB com GET sem cookie nem query. Depois do `MISS`, confirme `cf-cache-status: HIT`. Teste a
+sessão logada e a versão atualizada depois de editar. O painel mostra o resultado e o horário do purge. Em falha
+prolongada, a borda pode reter HTML até o TTL. Em retirada urgente, aplique bypass e purge pelo painel da Cloudflare.
+
 ## Configuração
 
 | Constante (`wp-config.php`) | Padrão | |

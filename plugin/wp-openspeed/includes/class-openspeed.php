@@ -7,6 +7,8 @@
  */
 defined('ABSPATH') || exit;
 
+require_once __DIR__ . '/class-openspeed-cloudflare.php';
+
 final class OpenSpeed {
     const OPTION = 'openspeed_options';
     const QUEUE_DIR = 'wp-openspeed';   // inside wp-content/uploads; deny it in nginx (see server/nginx)
@@ -36,6 +38,7 @@ final class OpenSpeed {
             $saved = get_option(self::OPTION, []);
             $o = array_merge([
                 'delay_js' => 1, 'lazyload' => 1, 'preload_lcp' => 1, 'remove_emoji' => 1, 'limit_heartbeat' => 1,
+                'cloudflare_html_cache' => 0, 'cloudflare_zone_id' => '', 'cloudflare_ttl' => OpenSpeed_Cloudflare::DEFAULT_TTL,
                 'minify_css' => 0, 'minify_js' => 0, 'critical_css' => 0, 'preload_fonts' => 0, 'image_dimensions' => 0, 'measured_backgrounds' => 0, 'used_css' => 0, 'preload_links' => 0, 'preconnect' => 0,
                 'delay_exclusions' => self::DEFAULT_DELAY_EXCLUSIONS, 'lazy_exclusions' => self::DEFAULT_LAZY_EXCLUSIONS,
                 'minify_exclusions' => [], 'critical_exclusions' => [], 'used_css_keep' => self::USED_KEEP,
@@ -80,8 +83,14 @@ final class OpenSpeed {
         }
         add_action('template_redirect', [__CLASS__, 'maybe_buffer'], PHP_INT_MAX);
         // Page cache: refresh what changed.
-        add_action('save_post', [__CLASS__, 'on_save_post'], 99, 3);
-        add_action('deleted_post', static fn() => self::request_full_refresh('post deleted'));
+        OpenSpeed_Cloudflare::init();
+        if (OpenSpeed_Cloudflare::active()) {
+            add_action('wp_after_insert_post', static fn($id, $post, $update, $before) => self::on_save_post($id, $post, $update, $before), 99, 4);
+            add_action('deleted_post', [OpenSpeed_Cloudflare::class, 'post_deleted']);
+        } else {
+            add_action('save_post', [__CLASS__, 'on_save_post'], 99, 3);
+            add_action('deleted_post', static fn() => self::request_full_refresh('post deleted'));
+        }
         add_action('wp_update_nav_menu', static fn() => self::request_full_refresh('menu'));
         add_action('customize_save_after', static fn() => self::request_full_refresh('customizer'));
         add_action('switch_theme', static fn() => self::request_full_refresh('theme'));
@@ -1759,7 +1768,7 @@ JS;
         return defined('OPENSPEED_CACHE_HEADER') ? (string) OPENSPEED_CACHE_HEADER : 'X-OpenSpeed-Cache';
     }
 
-    public static function on_save_post($id, $post, $update) {
+    public static function on_save_post($id, $post, $update, $before = null) {
         if (wp_is_post_revision($id) || wp_is_post_autosave($id) || !$post || $post->post_status === 'auto-draft') {
             return;
         }
@@ -1769,6 +1778,10 @@ JS;
         }
         $type = get_post_type_object($post->post_type);
         if (!$type || !$type->public) {
+            return;
+        }
+        if (OpenSpeed_Cloudflare::active()) {
+            OpenSpeed_Cloudflare::post_changed($post, $before);
             return;
         }
         $urls = [get_permalink($id), home_url('/')];
@@ -1796,6 +1809,9 @@ JS;
      * never reaches PHP from outside: the nginx config clears the header before fastcgi.
      */
     public static function refresh_urls(array $urls) {
+        if (OpenSpeed_Cloudflare::active() && OpenSpeed_Cloudflare::enqueue($urls)) {
+            return count($urls);
+        }
         $secret = self::refresh_secret();
         if ($secret === '') {
             return 0;
@@ -1822,6 +1838,9 @@ JS;
 
     /** Full refresh: PHP only drops a request file; the preload job on the server (server/bin) renews every URL. */
     public static function request_full_refresh($reason = '') {
+        if (OpenSpeed_Cloudflare::active()) {
+            OpenSpeed_Cloudflare::enqueue();
+        }
         $dir = self::queue_dir();
         if ($dir === '') {
             return false;

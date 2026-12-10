@@ -15,7 +15,7 @@ final class OpenSpeed_Admin {
         add_filter('page_row_actions', [__CLASS__, 'row_action'], 10, 2);
         add_filter('post_row_actions', [__CLASS__, 'row_action'], 10, 2);
         add_filter('plugin_action_links_' . plugin_basename(OPENSPEED_FILE), [__CLASS__, 'plugin_link']);
-        foreach (['all', 'url', 'css', 'object', 'options', 'defaults', 'minify', 'critical'] as $a) {
+        foreach (['all', 'url', 'css', 'object', 'options', 'defaults', 'minify', 'critical', 'cloudflare'] as $a) {
             add_action('admin_post_openspeed_' . $a, [__CLASS__, 'action_' . $a]);
         }
     }
@@ -35,6 +35,9 @@ final class OpenSpeed_Admin {
             'options'  => ['success', __('Settings saved. A full cache refresh was requested to apply them.', 'wp-openspeed')],
             'defaults' => ['success', __('Default settings restored. A full cache refresh was requested.', 'wp-openspeed')],
             'regex'    => ['error', __('Settings NOT saved: an exclusion line that starts with # must be a valid regular expression ending with #.', 'wp-openspeed')],
+            'cf-queued' => ['success', __('Cloudflare purge queued.', 'wp-openspeed')],
+            'cf-unavailable' => ['error', __('Could not queue the Cloudflare purge. Check the token, zone and queue directory.', 'wp-openspeed')],
+            'cf-zone' => ['error', __('The Cloudflare zone ID must contain 32 hexadecimal characters.', 'wp-openspeed')],
             'wait'     => ['warning', __('Same action repeated in less than 30 seconds: ignored to protect the server.', 'wp-openspeed')],
         ];
     }
@@ -178,10 +181,30 @@ final class OpenSpeed_Admin {
         self::back('object');
     }
 
+    public static function action_cloudflare() {
+        self::check('cloudflare');
+        $cf = OpenSpeed_Cloudflare::settings();
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$cf['zone'] || !OpenSpeed_Cloudflare::has_token()) {
+            self::back('cf-unavailable');
+        }
+        if (self::throttled('cloudflare')) {
+            self::back('wait');
+        }
+        self::back(OpenSpeed_Cloudflare::enqueue(null, $cf['zone']) ? 'cf-queued' : 'cf-unavailable');
+    }
+
     public static function action_options() {
         self::check('options');
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- checked in check()
-        $new = [];
+        $zone = is_string($_POST['cloudflare_zone_id'] ?? '') ? trim(wp_unslash($_POST['cloudflare_zone_id'] ?? '')) : '-';
+        if ($zone !== '' && OpenSpeed_Cloudflare::zone($zone) === '') {
+            self::back('cf-zone');
+        }
+        $new = [
+            'cloudflare_html_cache' => empty($_POST['cloudflare_html_cache']) ? 0 : 1,
+            'cloudflare_zone_id' => OpenSpeed_Cloudflare::zone($zone),
+            'cloudflare_ttl' => OpenSpeed_Cloudflare::ttl($_POST['cloudflare_ttl'] ?? null),
+        ];
         foreach (['delay_js', 'lazyload', 'preload_lcp', 'remove_emoji', 'limit_heartbeat', 'minify_css', 'minify_js', 'critical_css', 'preload_fonts', 'image_dimensions', 'measured_backgrounds', 'used_css', 'preload_links', 'preconnect'] as $k) {
             $new[$k] = empty($_POST[$k]) ? 0 : 1;
         }
@@ -485,6 +508,10 @@ final class OpenSpeed_Admin {
                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                     <input type="hidden" name="action" value="openspeed_options">
                     <?php wp_nonce_field('openspeed_options'); ?>
+                    <p><label><input type="checkbox" name="cloudflare_html_cache" value="1" <?php checked(!empty($o['cloudflare_html_cache'])); ?>> <strong><?php esc_html_e('Cloudflare HTML cache', 'wp-openspeed'); ?></strong></label></p>
+                    <p><label><?php esc_html_e('Cloudflare zone ID', 'wp-openspeed'); ?> <input type="text" name="cloudflare_zone_id" maxlength="32" value="<?php echo esc_attr($o['cloudflare_zone_id']); ?>"></label>
+                        <label><?php esc_html_e('Edge TTL (seconds)', 'wp-openspeed'); ?> <input type="number" name="cloudflare_ttl" min="60" max="2592000" value="<?php echo esc_attr($o['cloudflare_ttl']); ?>"></label></p>
+                    <p class="ls-small"><?php esc_html_e('Token in wp-config.php', 'wp-openspeed'); ?> · <?php echo OpenSpeed_Cloudflare::has_token() ? esc_html__('Configured', 'wp-openspeed') : esc_html__('Missing', 'wp-openspeed'); ?></p>
                     <p><label><input type="checkbox" name="delay_js" value="1" <?php checked(!empty($o['delay_js'])); ?>> <strong><?php esc_html_e('Delay JavaScript', 'wp-openspeed'); ?></strong> <?php esc_html_e('until the first visitor interaction. Largest gain on mobile.', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="lazyload" value="1" <?php checked(!empty($o['lazyload'])); ?>> <strong><?php esc_html_e('Lazy load', 'wp-openspeed'); ?></strong> <?php esc_html_e('images, iframes and backgrounds (the first 2 images and the exclusions load normally).', 'wp-openspeed'); ?></label></p>
                     <p><label><input type="checkbox" name="preload_links" value="1" <?php checked(!empty($o['preload_links'])); ?>> <strong><?php esc_html_e('Prefetch the linked page', 'wp-openspeed'); ?></strong> <?php esc_html_e('(when the mouse rests on a link of this site, or on touch, its page starts downloading: the next page opens faster. Left out: links with ?, admin, login, cart, files and other sites; nothing with data saver)', 'wp-openspeed'); ?></label></p>
@@ -515,6 +542,32 @@ final class OpenSpeed_Admin {
                     <p class="ls-small"><?php esc_html_e('A single script can also opt out with the attribute data-openspeed-nodelay, a link or script tag can skip minification with data-openspeed-nominify, and a stylesheet link can skip critical CSS with data-openspeed-nocritical. Saving requests a full cache refresh.', 'wp-openspeed'); ?></p>
                     <p><button class="button button-primary"><?php esc_html_e('Save settings', 'wp-openspeed'); ?></button>
                         <a class="button" href="<?php echo esc_url(self::link('defaults')); ?>" onclick="return confirm(<?php echo esc_attr(wp_json_encode(__('Restore the default settings?', 'wp-openspeed'))); ?>)"><?php esc_html_e('Restore defaults', 'wp-openspeed'); ?></a></p>
+                </form>
+                <?php $cf_status = OpenSpeed_Cloudflare::status(); ?>
+                <p id="openspeed-cf-status"><?php esc_html_e('Last Cloudflare purge', 'wp-openspeed'); ?> ·
+                    <?php if (!$cf_status) {
+                        esc_html_e('No purge yet', 'wp-openspeed');
+                    } else {
+                        $result = $cf_status['result'];
+                        if ($result === 'ok') {
+                            esc_html_e('OK', 'wp-openspeed');
+                        } else {
+                            $errors = [
+                                'origin' => __('Origin cache error', 'wp-openspeed'),
+                                'credentials' => __('Missing token', 'wp-openspeed'),
+                                'transport' => __('Transport error or timeout', 'wp-openspeed'),
+                                'response' => __('Invalid API response', 'wp-openspeed'),
+                            ];
+                            /* translators: %d: HTTP status of a failed purge. */
+                            echo esc_html($errors[$result] ?? sprintf(__('Purge error (HTTP %d)', 'wp-openspeed'), (int) $result));
+                        }
+                        echo ' · ' . esc_html(wp_date('Y-m-d H:i:s T', (int) $cf_status['time']));
+                    } ?>
+                </p>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                    <input type="hidden" name="action" value="openspeed_cloudflare">
+                    <?php wp_nonce_field('openspeed_cloudflare'); ?>
+                    <button class="button" <?php disabled(!OpenSpeed_Cloudflare::has_token() || empty($o['cloudflare_zone_id'])); ?>><?php esc_html_e('Purge everything in Cloudflare', 'wp-openspeed'); ?></button>
                 </form>
             </div>
         </div>

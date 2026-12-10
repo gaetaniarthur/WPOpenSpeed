@@ -23,6 +23,7 @@
  *   OPENSPEED_DATA_DIR        where WordPress reads the preload job state, the minified copies and the critical CSS
  *                              (read only).
  *                              Default: /var/lib/wp-openspeed (in Docker, mount it read-only at the same path).
+ *   OPENSPEED_CF_TOKEN        zone-scoped Cache Purge token for the optional Cloudflare HTML cache.
  *   OPENSPEED_DISABLE         true: no HTML optimization at all (emergency switch; the panel keeps working).
  */
 defined('ABSPATH') || exit;
@@ -32,6 +33,7 @@ define('OPENSPEED_FILE', __FILE__);
 
 require_once __DIR__ . '/includes/class-openspeed.php';
 OpenSpeed::init();
+register_deactivation_hook(__FILE__, static fn() => wp_clear_scheduled_hook(OpenSpeed_Cloudflare::CRON));
 
 add_action('init', static function () {
     // Needed for installs outside WordPress.org (GitHub, zip): the bundled translations live in /languages.
