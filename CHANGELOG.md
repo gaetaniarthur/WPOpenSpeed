@@ -5,6 +5,7 @@
 - **Cloudflare HTML cache** (optional, off by default): public canonical HTML can be cached at the edge while
   browsers revalidate. WordPress batches invalidations after advancing the nginx cache generation. Purge results and
   retries are shown in the panel. Uses the updated nginx snippets and a zone-scoped Cache Purge token.
+  A page kept off the edge only because its HTML carries a nonce keeps nginx's normal page cache.
 
 - **Link prefetch** (optional, off by default): a small script (not delayed, before the real `</body>`) prefetches
   the page of a link of this site when the mouse rests on it for 65 ms or on touch, once per address and at most 20

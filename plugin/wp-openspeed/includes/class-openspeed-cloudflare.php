@@ -214,17 +214,21 @@ final class OpenSpeed_Cloudflare {
             return;
         }
         ob_start(static function ($html, $phase) use ($settings) {
-            if (($phase & (PHP_OUTPUT_HANDLER_START | PHP_OUTPUT_HANDLER_FINAL))
+            $complete = ($phase & (PHP_OUTPUT_HANDLER_START | PHP_OUTPUT_HANDLER_FINAL))
                 === (PHP_OUTPUT_HANDLER_START | PHP_OUTPUT_HANDLER_FINAL)
                 && !($phase & PHP_OUTPUT_HANDLER_CLEAN) && !headers_sent() && http_response_code() === 200
                 && !(defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) && session_status() !== PHP_SESSION_ACTIVE
-                && stripos($html, '</html>') !== false && self::public_headers()
-                && preg_match('~(?:nonce|csrf|xsrf|authenticity_token)[\w.-]*["\x27]?\s*(?:[=:]|["\x27]?\s|>)~i', $html) === 0
-                && apply_filters('openspeed_cf_public_html', true)) {
+                && stripos($html, '</html>') !== false && self::public_headers();
+            $nonce = $complete
+                && preg_match('~(?:nonce|csrf|xsrf|authenticity_token)[\w.-]*["\x27]?\s*(?:[=:]|["\x27]?\s|>)~i', $html) === 1;
+            if ($complete && !$nonce && apply_filters('openspeed_cf_public_html', true)) {
                 // Disk copies can be retired after 48h. Allow for nginx's own 10h cache and delayed purge.
                 $ttl = preg_match('~/(?:openspeed-min|openspeed-used)/~i', $html) ? min(86400, $settings['ttl']) : $settings['ttl'];
                 header('Cache-Control: public, max-age=0, s-maxage=' . $ttl);
                 header('Cloudflare-CDN-Cache-Control: public, max-age=' . $ttl);
+                header('X-Accel-Expires: 36000');
+            } elseif ($nonce) {
+                // A nonce keeps the page off the edge, but a complete public page keeps nginx's 10h cache, as with the option off.
                 header('X-Accel-Expires: 36000');
             }
             return $html;

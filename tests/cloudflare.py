@@ -325,11 +325,14 @@ def test(temp, ids):
         ('Set-Cookie', '/edge-cookie/', {}, 'GET'),
         ('Vary on language', '/edge-vary/', {}, 'GET'),
         ('CSP nonce', '/edge-csp/', {}, 'GET'),
-        ('HTML nonce', '/edge-nonce/', {}, 'GET'),
     ]:
         response = req(path, headers=headers, method=method)
         check('s-maxage=' not in response[1].get('cache-control', '') and response[1].get(CACHE) != 'HIT',
               'excluded: ' + label)
+    req('/edge-nonce/')
+    nonce_page = req('/edge-nonce/')
+    check(nonce_page[0] == 200 and not edge(nonce_page) and 's-maxage=' not in nonce_page[1].get('cache-control', '')
+          and nonce_page[1].get(CACHE) == 'HIT', 'HTML nonce stays off the edge but keeps the nginx page cache')
     req('/edge-early-response/')
     early = req('/edge-early-response/')
     check(early[0] == 200 and not edge(early) and early[1].get(CACHE) != 'HIT',
