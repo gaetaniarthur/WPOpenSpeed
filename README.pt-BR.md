@@ -38,17 +38,18 @@ Regra de desenho:
 
 | | |
 |---|---|
-| **Adiar o JavaScript** | Todo script espera o primeiro evento de teclado, mouse, toque ou rolagem. A ordem é mantida e cada script roda uma vez. Código que espera `DOMContentLoaded`, `load` ou o `ready` do jQuery continua rodando. Gerenciadores de tags (GTM, gtag) rodam por último. O padrão mantém o jQuery e os scripts de início do Elementor sem atraso. |
+| **Adiar o JavaScript** | Os scripts elegíveis esperam o primeiro evento de teclado, mouse, toque ou rolagem. O carregador preserva os eventos dos scripts e executa os ouvintes de `DOMContentLoaded`, `load` e `ready` do jQuery. Gerenciadores de tags (GTM, gtag) rodam por último. O padrão mantém o jQuery e dependências selecionadas sem atraso. Nas páginas com módulo inline executável, o navegador controla a execução de todos os scripts para preservar a ordem das dependências. |
+| **Menu móvel do Elementor Pro** | Com o adiamento ligado, o cabeçalho clássico horizontal e esticado compatível aceita o primeiro toque e o teclado enquanto o widget carrega. Os links originais permanecem num `details` se o JavaScript estiver indisponível. A adaptação exige a estrutura reconhecida de `nav-menu.default` no cabeçalho e o script adiado de handlers. Teste menus personalizados e outros widgets separadamente. |
 | **Carregamento tardio** | `loading="lazy"` nativo para imagens e iframes, e IntersectionObserver para `background-image` inline. As duas primeiras imagens, iframes ocultos (como o `<noscript>` do GTM), `skip-lazy`/`no-lazy` e as suas exclusões carregam normalmente. |
-| **Prioridade do LCP** | A primeira imagem recebe `fetchpriority="high"`. Um banner em `<picture>` recebe um `<link rel="preload">` por `media` de cada `<source>`, e o celular baixa só a imagem dele. |
+| **Prioridade do LCP** | A primeira imagem recebe `fetchpriority="high"`. Em `<picture>` com uma condição de mídia simples, a pré-carga preserva as opções de imagem e os tamanhos responsivos. Quando as fontes podem se sobrepor, o navegador escolhe a imagem sem pré-carga. |
 | **Limpeza** | Tira o script de emoji e a dica de DNS dele. O Heartbeat fica desligado para visitantes e a cada 60 s no painel. |
 | **Cache de página no nginx** | 10 h para páginas (10 min para 404/410). Nunca entra no cache: usuário logado, envio de formulário, URL com `?`, `/wp-admin`, login, API REST, XML-RPC, cron, feeds e carrinho, checkout e conta do WooCommerce. |
 | **CSS e JS minificados** | O esbuild (um parser de verdade) gera cópias dos CSS/JS do tema, dos plugins e do núcleo no servidor, fora do PHP-FPM, com um usuário sem privilégio (ou, no Docker, num container descartável sem rede). Cada cópia tem o hash do conteúdo no nome e as versões antigas ficam 48 h, então página em cache nunca aponta para arquivo sumido ou diferente. A cópia só é usada enquanto bate byte a byte com o original; arquivos `.min`, SRI, módulos e scripts que calculam o próprio endereço ficam com o original. |
 | **CSS crítico** | Em cada página, as regras de CSS que a primeira tela usa (celular e computador, antes de qualquer interação) vão dentro do HTML, e as folhas completas carregam sem bloquear, no lugar original (a cascata não muda; `<noscript>` de reserva). Medido num navegador de verdade no servidor, num container descartável sem acesso à internet, nunca no PHP. A página só o recebe enquanto é exatamente a página medida: o conteúdo de cada folha e de cada script que roda cedo e o HTML inteiro entram numa assinatura, e qualquer mudança serve o CSS completo e pede uma nova medição. Páginas com CSS que não dá para conferir (servido pelo PHP, de terceiros, `@import`) ficam como estão. |
 | **Pré-carga de fontes** | Opcional. As fontes da web que desenham a primeira tela, medidas no servidor junto com o CSS crítico (no máximo as 2 de maior área), pré-carregadas no começo do `<head>`, para o texto não pular quando a fonte chega. Só arquivo que existe no disco; a pré-carga antiga equivalente é trocada, a condicional fica. |
 | **Medidas das imagens** | Opcional. Uma `<img>` sem `width`/`height` recebe as medidas do arquivo no disco (a outra pela proporção, quando só uma está lá), e a página não pula quando a imagem chega. Só arquivos do próprio site; imagens externas, SVG, com lazyload por JS e `<picture>` com direção de arte ficam como estão. Precisa de `height: auto` nas imagens no tema (a maioria tem). |
-| **Fundos pela medição** | Opcional, usando o gerador no servidor. Funciona também com CSS inline ou de terceiros. O gerador mede quais fundos inline aparecem na primeira tela do celular e do computador; os outros, inclusive os 2 primeiros, esperam o carregador do lazyload. Sem medição (ou com a página mudada) fica a regra fixa: os 2 primeiros carregam normalmente. |
-| **Só o CSS usado** | Opcional, com a geração do CSS crítico. As folhas que o CSS crítico adia viram cópias só com as regras que a página usa (seletor que atinge algum elemento da página inteira, ou cujas classes aparecem todas na página ou nos scripts dela); cópias iguais são compartilhadas entre páginas. Classes postas por scripts de outros sites vão em "Sempre manter no CSS usado" (padrão `recaptcha`). Precisa do location `/openspeed-used/` do snippet do nginx. Desligado por padrão: num site em que o CSS crítico já adia todas as folhas, economizou 11-23 KB por página e não mudou FCP, LCP nem TBT; meça no seu. |
+| **Fundos pela medição** | O gerador opcional do servidor identifica os fundos inline da primeira tela do celular ou computador, inclusive em páginas com apenas CSS inline. Os demais aguardam o carregador do lazyload. Se uma folha de terceiros impedir a verificação, faltar uma medição ou a página mudar, os dois primeiros carregam normalmente. |
+| **Só o CSS usado** | Opcional, com a geração do CSS crítico. As folhas que o CSS crítico adia viram cópias só com as regras que a página usa (seletor que atinge algum elemento da página inteira, ou cujas classes aparecem todas na página ou nos scripts dela); cópias iguais são compartilhadas entre páginas. Mudanças nos scripts adiados ou nos arquivos locais deles invalidam as folhas reduzidas. Se um script não puder ser verificado, a página mantém as folhas completas. Use "Sempre manter no CSS usado" para classes construídas dinamicamente (padrão `recaptcha`). Precisa do location `/openspeed-used/` do snippet do nginx. Desligado por padrão: num site em que o CSS crítico já adia todas as folhas, economizou 11-23 KB por página e não mudou FCP, LCP nem TBT; meça no seu. |
 | **Pré-carregar o link** | Opcional. Com o mouse parado num link do site (65 ms) ou no toque, a página do link é pré-carregada (`<link rel=prefetch>`, uma vez por endereço, até 20 por página): a próxima abre mais rápido. Fora: outros sites, links com query, admin/login/logout, feed, arquivos, carrinho/checkout/conta, outra aba, download e `data-openspeed-noprefetch`; nada com economia de dados ou 2G. |
 | **Pré-conexão** | Opcional, usando o gerador no servidor. Funciona também com CSS inline ou de terceiros. O gerador anota os domínios de fora que a página pede antes da interação (fontes, imagens...); até 4 ganham um `<link rel=preconnect>` logo depois do `<meta charset>` (`crossorigin` nos de fonte), pulando os que a página já pré-conecta. |
 | **Renovação geral confiável** | Só conta como concluída quando todas as páginas da lista responderam, pelo menos uma página HTML voltou com 200 e nenhuma resposta veio do cache antigo (segredo errado é detectado). Senão, fica pendente e é repetida depois de 1, 5, 15 e 60 minutos, no máximo cinco vezes por ciclo de 8 horas; um pedido novo do WordPress ganha mais uma tentativa. Rodadas interrompidas são detectadas. O painel mostra o motivo. |
@@ -66,6 +67,8 @@ Copie `plugin/wp-openspeed` para `wp-content/plugins/` e ative. As otimizações
 OpenSpeed** tem o cartão **Configuração do servidor**, que mostra o que está funcionando.
 
 ### 2. O cache de página (nginx)
+
+Atualize os arquivos `wp-openspeed-http.conf` e `wp-openspeed-php.conf` juntos. HEAD lê a entrada de GET e não grava no cache. Até o primeiro GET, consultas HEAD com cache frio chegam ao PHP. Após a atualização, verifique uma edição na mesma URL e confira se os dois métodos mostram os cabeçalhos atualizados.
 
 1. Copie `server/nginx/wp-openspeed-*.conf` para `/etc/nginx/wp-openspeed/`.
 2. Inclua os arquivos:
@@ -89,6 +92,12 @@ OpenSpeed** tem o cartão **Configuração do servidor**, que mostra o que está
 Atenção: um `add_header` dentro de um `location` faz o nginx ignorar os `add_header` do bloco `server`. Se você
 define cabeçalhos de segurança no `server`, repita-os no location do PHP.
 
+Mantenha os três arquivos do nginx atualizados mesmo com a Cloudflare desligada. Ao retirar um post, trocar seu
+endereço ou alterar os arquivos de categorias, o nginx passa a usar uma nova chave baseada no ETag de
+`uploads/wp-openspeed/edge-epoch`. O PHP precisa gravar nessa pasta e o nginx precisa ler o arquivo. Se o painel
+avisar de falha na invalidação, confira as permissões e os três arquivos de configuração. Verifique o endereço
+antigo com GET e HEAD anônimos antes de confiar no cache.
+
 ### 3. A tarefa de pré-carga (systemd)
 
 ```sh
@@ -104,6 +113,8 @@ sudo systemctl enable --now wp-openspeed-preload.timer wp-openspeed-queue.timer
 - `wp-openspeed-queue.timer`: a cada minuto, atende os pedidos feitos no WordPress (botões do painel, menus,
   templates) e repete uma renovação que não terminou.
 - A tarefa lê o `sitemap_index.xml` (Yoast SEO, Rank Math) ou o `wp-sitemap.xml` (núcleo).
+- `MAX_URLS` limita o número de URLs renovadas por lote (5.000 por padrão). O temporizador da fila
+  retoma as URLs restantes até concluir a tarefa.
 - Roda como root e precisa de `bash`, `curl`, `flock` e `setpriv` (util-linux).
 - Nunca grava na árvore do WordPress: o arquivo de pedido é lido e apagado **como o usuário do servidor web**
   (`WEB_USER`), e o estado da tarefa vai para `/var/lib/wp-openspeed/status` (só o root grava; o WordPress lê). Se o
@@ -152,6 +163,23 @@ sudo wp-openspeed-critical prepare                                           # D
 - O gerador é Node, postcss, esbuild e o Chromium do Debian, fixados em `server/critical` (imagem base por digest,
   `package-lock.json`, esbuild por sha256). Quando o Debian tirar o build fixado do Chromium, rode o `build` com
   `CHROMIUM_VERSION=<versão atual>`.
+- O gerador roda em um contêiner temporário. Para manter a imagem, configure a limpeza agendada do Docker
+  para excluir o rótulo `wp-openspeed.keep=1` com `--filter "label!=wp-openspeed.keep=1"`.
+  O rótulo sozinho não impede a remoção. Se a limpeza do Coolify preserva imagens com `coolify.managed=true`,
+  defina `CRITICAL_COOLIFY=1` no `preload.conf` antes de construir. O padrão é 0. Reconstrua a imagem ao mudar
+  essa opção e mantenha o valor para a recuperação automática. Cada opção gera uma tag diferente.
+- `wp-openspeed-critical ready` confere a imagem local e as permissões de saída. O código 0 indica que o
+  gerador está pronto, 1 indica que nenhuma imagem foi configurada e 2 indica que a instalação precisa de
+  reparo. Para recuperar uma imagem removida pelo Docker, defina
+  `CRITICAL_SOURCE=/caminho/para/WPOpenSpeed/server/critical` em `preload.conf`. Use uma pasta confiável e
+  a mesma configuração de `CHROMIUM_VERSION` da construção original. O gerador tenta reconstruir a imagem
+  uma vez por hora se o hash da fonte coincidir com a tag instalada. Registra um alerta após três falhas
+  consecutivas e um aviso de recuperação quando a geração volta a funcionar.
+- O gerador salva o progresso antes de atingir `CRITICAL_TIMEOUT` (2.400 segundos por padrão). Você também
+  pode limitar as páginas por lote com `CRITICAL_BATCH_SIZE`. O código 4 orienta a pré-carga a retomar
+  o trabalho na próxima execução do temporizador da fila, sem alerta de erro. Uma mudança na lista de
+  páginas ou no gerador reinicia a rodada. A limpeza de órfãos exige uma rodada completa e bem-sucedida
+  com o sitemap e todos os mapas filhos válidos.
 - Cada rodada é um container descartável: uid próprio (`CRITICAL_UID`, 64991 por padrão, nunca uma conta do
   servidor), sem capacidades, sistema de arquivos só leitura, 1 CPU e 1,2 GB de memória, só o `DATA_DIR` montado. Ele
   pede ao nginx cada página do sitemap (um pedido com query a cada 700 ms, repetido em 429/5xx) e serve o Chromium só
@@ -254,11 +282,24 @@ Compare medianas de TTFB com GET sem cookie nem query. Depois do `MISS`, confirm
 sessão logada e a versão atualizada depois de editar. O painel mostra o resultado e o horário do purge. Em falha
 prolongada, a borda pode reter HTML até o TTL. Em retirada urgente, aplique bypass e purge pelo painel da Cloudflare.
 
+## Desinstalação
+
+1. Se o cache de HTML na Cloudflare estiver ligado, desligue-o, aguarde a confirmação do purge e remova a regra de cache.
+2. Aguarde a conclusão dos pedidos de pré-carga. Desligue os timers com
+   `sudo systemctl disable --now wp-openspeed-preload.timer wp-openspeed-queue.timer`.
+   Confira se os dois serviços `.service` correspondentes pararam e pause agendadores personalizados.
+3. Desative o plugin e exclua-o no WordPress. A exclusão para se houver uma trava ativa na fila ou o marcador
+   `in-progress` da pré-carga. Confira os logs do serviço, conclua a tarefa interrompida e tente de novo.
+4. O WordPress remove opções, travas e arquivos de pedidos. Uma nova geração desligada em `edge-epoch` impede
+   que o nginx volte a servir páginas antigas. A configuração e o estado das tarefas ficam no servidor. Retire
+   os arquivos de configuração do plugin no nginx e confirme a recarga antes de remover o marcador. Limpe o
+   cache antigo de páginas antes de reutilizá-lo.
+
 ## Configuração
 
 | Constante (`wp-config.php`) | Padrão | |
 |---|---|---|
-| `OPENSPEED_REFRESH_SECRET` | nenhum | Segredo de renovação, 32+ caracteres. Sem ele, nada é renovado ao salvar. |
+| `OPENSPEED_REFRESH_SECRET` | nenhum | Segredo de 32 ou mais caracteres para aquecer URLs individuais. A troca da geração do cache do nginx independe dele. |
 | `OPENSPEED_REFRESH_BASE` | `http://127.0.0.1` | Por onde o PHP chega ao nginx dentro do servidor. |
 | `OPENSPEED_CACHE_HEADER` | `X-OpenSpeed-Cache` | Cabeçalho da resposta com o estado do cache (`HIT`, `MISS`, `BYPASS`...). |
 | `OPENSPEED_DATA_DIR` | `/var/lib/wp-openspeed` | Onde o WordPress lê o estado da tarefa de pré-carga e as cópias minificadas (só leitura). |
@@ -295,7 +336,14 @@ A pasta `tests/` tem um laboratório Docker que roda a configuração real do ng
 ```sh
 tests/up.sh            # precisa de Docker; http://localhost:8090
 python3 tests/e2e.py
+python3 tests/cloudflare.py
 docker compose -f tests/docker-compose.yml exec -T tools bash /opt/repo/tests/preload-retries.sh
+docker compose -f tests/docker-compose.yml exec -T tools bash /opt/repo/tests/critical-ready.sh
+
+# Testa o menu gerado pelo PHP no Chromium, inclusive em toques que não emitem click.
+gerador=$(docker compose -f tests/docker-compose.yml exec -T tools cat /usr/local/lib/wp-openspeed/critical-image)
+php tests/html-reader.php --menu-fixture | docker run --rm -i --network none --pull never \
+  -v "$PWD/tests/menu-touch.mjs:/opt/wp-openspeed-critical/menu-touch.mjs:ro" --entrypoint node "$gerador" menu-touch.mjs
 docker compose -f tests/docker-compose.yml down -v
 ```
 

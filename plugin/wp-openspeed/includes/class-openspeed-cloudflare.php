@@ -11,6 +11,8 @@ final class OpenSpeed_Cloudflare {
     const STATE = 'edge-queue.json';
     const API = 'https://api.cloudflare.com/client/v4/zones/';
     private static $previous = [];
+    private static $terms = [];
+    private static $related = [];
 
     public static function settings() {
         $saved = (array) get_option(OpenSpeed::OPTION, []);
@@ -58,17 +60,33 @@ final class OpenSpeed_Cloudflare {
         add_action('update_option_' . OpenSpeed::OPTION, [__CLASS__, 'settings_changed'], 10, 2);
         add_action('add_option_' . OpenSpeed::OPTION, static fn($name, $value) => self::settings_changed([], $value), 10, 2);
         add_action('delete_option', static function ($name) {
-            if ($name === OpenSpeed::OPTION) {
+            if ($name === OpenSpeed::OPTION && !defined('WP_UNINSTALL_PLUGIN')) {
                 $old = self::settings();
                 if ($old['enabled'] && $old['zone'] !== '') {
                     add_action('deleted_option', static function ($deleted) use ($old) {
                         if ($deleted === OpenSpeed::OPTION) {
-                            self::enqueue(null, $old['zone'], true);
+                            self::$settings_queued = self::enqueue(null, $old['zone'], true) && self::$settings_queued;
                         }
                     });
                 }
             }
         });
+        add_action('pre_post_update', static fn($id) => self::remember($id));
+        add_action('wp_trash_post', static fn($id) => self::remember($id));
+        add_action('before_delete_post', static fn($id) => self::remember($id));
+        // Includes approved -> delete, after WordPress has cleared the deleted comment from its cache.
+        add_action('transition_comment_status', static function ($new, $old, $comment) {
+            if ($new !== $old && ($new === 'approved' || $old === 'approved')) {
+                OpenSpeed::refresh_urls([get_permalink($comment->comment_post_ID)]);
+            }
+        }, 10, 3);
+        add_action('edit_terms', [__CLASS__, 'remember_term'], 10, 2);
+        add_action('pre_delete_term', [__CLASS__, 'remember_term'], 10, 2);
+        add_action('edited_term', [__CLASS__, 'term_changed'], 10, 3);
+        add_action('delete_term', static fn($id, $tt, $tax) => self::term_changed($id, $tt, $tax, true), 10, 3);
+        add_action('add_term_relationship', [__CLASS__, 'remember_relationship'], 10, 3);
+        add_action('delete_term_relationships', [__CLASS__, 'remember_relationship'], 10, 3);
+        add_action('admin_notices', [__CLASS__, 'origin_notice']);
         if (!self::active()) {
             return;
         }
@@ -82,19 +100,6 @@ final class OpenSpeed_Cloudflare {
         add_action('template_redirect', [__CLASS__, 'buffer'], PHP_INT_MAX - 1);
         add_filter('exit_on_http_head', static fn($exit) => self::request_is_public() ? false : $exit);
         add_action('init', [__CLASS__, 'schedule']);
-        add_action('pre_post_update', static fn($id) => self::remember($id));
-        add_action('wp_trash_post', static fn($id) => self::remember($id));
-        add_action('before_delete_post', static fn($id) => self::remember($id));
-        add_action('transition_comment_status', static function ($new, $old, $comment) {
-            if ($new !== $old && ($new === 'approved' || $old === 'approved')) {
-                self::enqueue([get_permalink($comment->comment_post_ID)]);
-            }
-        }, 10, 3);
-        add_action('deleted_comment', static function ($id, $comment) {
-            if ((string) $comment->comment_approved === '1') {
-                self::enqueue([get_permalink($comment->comment_post_ID)]);
-            }
-        }, 10, 2);
         $widget = static function ($name) {
             if ($name === 'sidebars_widgets' || strpos($name, 'widget_') === 0) {
                 OpenSpeed::request_full_refresh('widget');
@@ -106,17 +111,23 @@ final class OpenSpeed_Cloudflare {
         add_action('wp_delete_nav_menu', static fn() => OpenSpeed::request_full_refresh('menu deleted'));
     }
 
+    private static $settings_queued = true;
+
+    public static function settings_queued() {
+        return self::$settings_queued;
+    }
+
     public static function settings_changed($old, $new) {
         $old = (array) $old;
         $new = (array) $new;
         $old_zone = !empty($old['cloudflare_html_cache']) ? self::zone($old['cloudflare_zone_id'] ?? '') : '';
         $current = self::settings();
         if ($old_zone !== '' && (!$current['enabled'] || $old_zone !== $current['zone'])) {
-            self::enqueue(null, $old_zone, true);
+            self::$settings_queued = self::enqueue(null, $old_zone, true) && self::$settings_queued;
         }
         if (self::active($current)) {
             $rotate = $old_zone !== $current['zone'] || ($old['cloudflare_ttl'] ?? null) !== ($new['cloudflare_ttl'] ?? null);
-            self::enqueue(null, $current['zone'], $rotate);
+            self::$settings_queued = self::enqueue(null, $current['zone'], $rotate) && self::$settings_queued;
         }
     }
 
@@ -131,6 +142,25 @@ final class OpenSpeed_Cloudflare {
         clearstatcache(true, $path);
         // nginx's static ETag is based on mtime and size. Always advance it, even inside the same second.
         return self::write($path, $enabled ? 'edge' : 'off', max(time(), (int) @filemtime($path) + 1));
+    }
+
+    // Uninstall must never restore the pre-generation cache key or remove work in progress.
+    public static function retire_origin($dir, $cleanup) {
+        $locks = [];
+        try {
+            foreach (['edge-worker.lock', 'edge-state.lock'] as $file) {
+                $path = $dir . '/' . $file;
+                if (is_link($path) || !($lock = self::lock($path, LOCK_EX | LOCK_NB))) {
+                    return false;
+                }
+                $locks[] = $lock;
+            }
+            return !is_link($dir . '/' . self::EPOCH) && self::rotate($dir, false) && $cleanup();
+        } finally {
+            foreach ($locks as $lock) {
+                fclose($lock);
+            }
+        }
     }
 
     private static function write($path, $data, $mtime = null) {
@@ -219,15 +249,17 @@ final class OpenSpeed_Cloudflare {
                 && !($phase & PHP_OUTPUT_HANDLER_CLEAN) && !headers_sent() && http_response_code() === 200
                 && !(defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) && session_status() !== PHP_SESSION_ACTIVE
                 && stripos($html, '</html>') !== false && self::public_headers();
-            $nonce = $complete
-                && preg_match('~(?:nonce|csrf|xsrf|authenticity_token)[\w.-]*["\x27]?\s*(?:[=:]|["\x27]?\s|>)~i', $html) === 1;
-            if ($complete && !$nonce && apply_filters('openspeed_cf_public_html', true)) {
+            if (!$complete || !apply_filters('openspeed_cf_public_html', true)) {
+                return $html;
+            }
+            $nonce = preg_match('~(?:nonce|csrf|xsrf|authenticity_token)[\w.-]*["\x27]?\s*(?:[=:]|["\x27]?\s|>)~i', $html);
+            if ($nonce === 0) {
                 // Disk copies can be retired after 48h. Allow for nginx's own 10h cache and delayed purge.
                 $ttl = preg_match('~/(?:openspeed-min|openspeed-used)/~i', $html) ? min(86400, $settings['ttl']) : $settings['ttl'];
                 header('Cache-Control: public, max-age=0, s-maxage=' . $ttl);
                 header('Cloudflare-CDN-Cache-Control: public, max-age=' . $ttl);
                 header('X-Accel-Expires: 36000');
-            } elseif ($nonce) {
+            } elseif ($nonce === 1) {
                 // A nonce keeps the page off the edge, but a complete public page keeps nginx's 10h cache, as with the option off.
                 header('X-Accel-Expires: 36000');
             }
@@ -288,7 +320,7 @@ final class OpenSpeed_Cloudflare {
         $segments = explode('/', trim($path, '/'));
         foreach ($segments as &$segment) {
             $segment = rawurldecode($segment);
-            if ($segment === '.' || $segment === '..' || preg_match('/[\x00-\x20\x7f\/\\\\?#]/', $segment)) {
+            if ($segment === '.' || $segment === '..' || preg_match('/[\x00-\x1f\x7f\/\\\\?#]/', $segment)) {
                 return '';
             }
             $segment = rawurlencode($segment);
@@ -330,16 +362,106 @@ final class OpenSpeed_Cloudflare {
         return $urls;
     }
 
+    public static function origin_notice() {
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+        if (get_transient('openspeed_origin_failed')) {
+            echo '<div class="notice notice-error"><p>' . esc_html__('Could not invalidate the origin cache. Check queue permissions and verify removed URLs before relying on the cache.', 'wp-openspeed') . '</p></div>';
+        } elseif ((OpenSpeed::refresh_secret() !== '' || self::active()) && !isset($_SERVER['OPENSPEED_CF_BLOCK'])) {
+            echo '<div class="notice notice-warning"><p>' . esc_html__('The nginx page-cache configuration is missing the origin generation. Update the nginx snippets and verify removed URLs.', 'wp-openspeed') . '</p></div>';
+        }
+    }
+
+    // A retired permalink can disappear from the sitemap. Invalidate the namespace before warming URLs.
+    private static function invalidate($urls, $rotate = false) {
+        $urls = array_values(array_unique(array_filter($urls, 'is_string')));
+        if (self::active()) {
+            if (!self::enqueue($urls, '', $rotate)) {
+                set_transient('openspeed_origin_failed', 1, DAY_IN_SECONDS);
+            }
+            return;
+        }
+        if ($rotate) {
+            $dir = self::dir();
+            if ($dir === '' || !self::with_state($dir, static fn(&$state) => self::rotate($dir, false))) {
+                set_transient('openspeed_origin_failed', 1, DAY_IN_SECONDS);
+            }
+        }
+        OpenSpeed::refresh_urls($urls);
+    }
+
+    private static function term_urls($id, $taxonomy) {
+        $base = get_term_link((int) $id, $taxonomy);
+        if (!$base || is_wp_error($base)) {
+            return [];
+        }
+        return self::active() ? self::archives($base, get_term_feed_link($id, $taxonomy)) : [$base];
+    }
+
+    public static function remember_term($id, $taxonomy) {
+        if (is_taxonomy_viewable($taxonomy)) {
+            self::$terms[$taxonomy][$id] = self::term_urls($id, $taxonomy);
+        }
+    }
+
+    public static function term_changed($id, $tt, $taxonomy, $deleted = false) {
+        if (!is_taxonomy_viewable($taxonomy)) {
+            return;
+        }
+        $old = self::$terms[$taxonomy][$id] ?? [];
+        unset(self::$terms[$taxonomy][$id]);
+        $new = $deleted ? [] : self::term_urls($id, $taxonomy);
+        self::invalidate(array_merge($old, $new, [home_url('/')]), true);
+    }
+
+    // Direct term changes can skip wp_after_insert_post. Wait for WordPress to clear its term caches.
+    public static function remember_relationship($id, $tt, $taxonomy) {
+        if (isset(self::$previous[$id]) || !empty(self::$terms[$taxonomy]) || !is_taxonomy_viewable($taxonomy)) {
+            return;
+        }
+        $post = get_post($id);
+        if (!$post || $post->post_status !== 'publish' || !is_object_in_taxonomy($post->post_type, $taxonomy)) {
+            return;
+        }
+        self::remember($id);
+        if (isset(self::$previous[$id])) {
+            if (!self::$related) {
+                add_action('shutdown', [__CLASS__, 'flush_relationships']);
+            }
+            self::$related[$id] = true;
+        }
+    }
+
+    public static function flush_relationships() {
+        foreach (array_keys(self::$related) as $id) {
+            $post = get_post($id);
+            if ($post) {
+                self::post_changed($post, null, true);
+            } else {
+                self::post_deleted($id);
+            }
+        }
+    }
+
     private static function post_urls($post) {
         $id = $post->ID;
+        $edge = self::active();
         $urls = [get_permalink($post)];
-        $urls = array_merge($urls, self::archives(home_url('/'), get_feed_link()),
-            self::archives(get_author_posts_url($post->post_author), get_author_feed_link($post->post_author)));
+        if ($edge) {
+            $urls = array_merge($urls, self::archives(home_url('/'), get_feed_link()),
+                self::archives(get_author_posts_url($post->post_author), get_author_feed_link($post->post_author)),
+                self::archives(get_post_type_archive_link($post->post_type), get_post_type_archive_feed_link($post->post_type)));
+        } else {
+            $urls[] = home_url('/');
+            $urls[] = home_url('/wp-sitemap.xml');
+            $urls[] = home_url('/sitemap_index.xml');
+            $urls[] = home_url('/' . $post->post_type . '-sitemap.xml');
+        }
         $posts_page = (int) get_option('page_for_posts');
         if ($posts_page) {
-            $urls = array_merge($urls, self::archives(get_permalink($posts_page)));
+            $urls = array_merge($urls, $edge ? self::archives(get_permalink($posts_page)) : [get_permalink($posts_page)]);
         }
-        $urls = array_merge($urls, self::archives(get_post_type_archive_link($post->post_type), get_post_type_archive_feed_link($post->post_type)));
         foreach (get_object_taxonomies($post->post_type, 'objects') as $tax) {
             if (!$tax->public) {
                 continue;
@@ -348,8 +470,7 @@ final class OpenSpeed_Cloudflare {
                 if ($term instanceof WP_Term) {
                     $terms = array_merge([$term->term_id], get_ancestors($term->term_id, $tax->name, 'taxonomy'));
                     foreach ($terms as $term_id) {
-                        $urls = array_merge($urls, self::archives(get_term_link((int) $term_id, $tax->name),
-                            get_term_feed_link((int) $term_id, $tax->name)));
+                        $urls = array_merge($urls, self::term_urls($term_id, $tax->name));
                     }
                 }
             }
@@ -367,24 +488,32 @@ final class OpenSpeed_Cloudflare {
         }
     }
 
-    public static function post_changed($post, $before = null) {
+    public static function post_changed($post, $before = null, $direct = false) {
         $previous = self::$previous[$post->ID] ?? [];
-        unset(self::$previous[$post->ID]);
+        if (!$direct && isset(self::$related[$post->ID]) && (!$before || $before->post_status !== 'publish')) {
+            $previous = [];
+        }
+        unset(self::$previous[$post->ID], self::$related[$post->ID]);
         if (!$previous && $before && $before->post_status === 'publish') {
             $previous = self::post_urls($before);
         }
-        if ($post->post_status === 'publish') {
-            $previous = array_merge($previous, self::post_urls($post));
+        $current = $post->post_status === 'publish' ? self::post_urls($post) : [];
+        if (!$previous && !$current) {
+            return;
         }
-        if ($previous) {
-            OpenSpeed::refresh_urls((array) apply_filters('openspeed_refresh_urls', $previous, $post));
-        }
+        $retired = $previous && (!$current || $previous[0] !== $current[0]
+            || ($before && ($before->post_password ?? '') !== ($post->post_password ?? ''))
+            || (!self::active() && (array_diff($previous, $current) || array_diff($current, $previous))));
+        $urls = array_merge($previous, $current);
+        $urls = (array) apply_filters('openspeed_refresh_urls', $urls, $post);
+        self::invalidate($urls, $retired);
     }
 
     public static function post_deleted($id) {
         if (isset(self::$previous[$id])) {
-            OpenSpeed::refresh_urls(self::$previous[$id]);
-            unset(self::$previous[$id]);
+            $urls = self::$previous[$id];
+            unset(self::$previous[$id], self::$related[$id]);
+            self::invalidate($urls, true);
         }
     }
 
@@ -393,6 +522,10 @@ final class OpenSpeed_Cloudflare {
             return;
         }
         $job = $state['jobs'][$zone] ?? ['pending' => [], 'next' => time() + 10];
+        unset($job['origin_ready']);
+        if ($urls === null) {
+            unset($job['remaining']);
+        }
         $job['pending'] = $urls === null || $job['pending'] === null ? null : $job['pending'] + $urls;
         $state['jobs'][$zone] = $job;
     }
@@ -411,10 +544,19 @@ final class OpenSpeed_Cloudflare {
         }
         if ($urls !== null) {
             $urls = array_fill_keys(array_filter(array_map([__CLASS__, 'normalized'], $urls)), true);
+            if (!$urls && !$rotate) { return false; }
         }
         $ok = self::with_state($dir, static function (&$state) use ($zone, $urls, $rotate, $dir) {
             self::merge($state, $zone, $urls);
-            return !$rotate || self::rotate($dir, self::active());
+            if ($rotate) {
+                if (!self::rotate($dir, self::active())) {
+                    return false;
+                }
+                if (isset($state['jobs'][$zone])) {
+                    $state['jobs'][$zone]['origin_ready'] = true;
+                }
+            }
+            return true;
         });
         self::schedule();
         return $ok;
@@ -497,14 +639,25 @@ final class OpenSpeed_Cloudflare {
                         continue;
                     }
                     if (!isset($job['batch'])) {
-                        // Rotate the origin namespace, including archive/404/HEAD variants, before going to the edge.
-                        if (!self::rotate($dir, self::active($settings))) {
-                            $state['status'] = ['result' => 'origin', 'time' => time()];
-                            return false;
+                        // Freeze a generation once. Edits during retries or later chunks land in pending, never in this snapshot.
+                        if (empty($job['remaining'])) {
+                            if (empty($job['origin_ready']) && !self::rotate($dir, self::active($settings))) {
+                                $state['status'] = ['result' => 'origin', 'time' => time()];
+                                return false;
+                            }
+                            unset($job['origin_ready']);
+                            if ($job['pending'] === null) {
+                                $job['batch'] = ['purge_everything' => true];
+                            } else {
+                                $job['remaining'] = $job['pending'];
+                            }
+                            $job['pending'] = [];
                         }
-                        $job['batch'] = $job['pending'] === null ? ['purge_everything' => true]
-                            : ['files' => array_keys(array_slice($job['pending'], 0, 30, true))];
-                        $job['pending'] = $job['pending'] === null ? [] : array_diff_key($job['pending'], array_fill_keys($job['batch']['files'], true));
+                        if (!empty($job['remaining'])) {
+                            $files = array_slice($job['remaining'], 0, 30, true);
+                            $job['batch'] = ['files' => array_keys($files)];
+                            $job['remaining'] = array_diff_key($job['remaining'], $files);
+                        }
                         $state['jobs'][$zone] = $job;
                     }
                     return [$zone, $job['batch']];
@@ -525,7 +678,7 @@ final class OpenSpeed_Cloudflare {
                 $state['status'] = ['time' => $now, 'result' => $reply['result']];
                 if ($reply['result'] === 'ok') {
                     unset($job['batch'], $job['failures']);
-                    if ($job['pending'] === []) {
+                    if ($job['pending'] === [] && empty($job['remaining'])) {
                         unset($state['jobs'][$zone]);
                         return;
                     }

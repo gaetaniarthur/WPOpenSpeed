@@ -25,10 +25,14 @@ final class OpenSpeed_Admin {
             'all'      => ['success', __('Request recorded: the whole page cache will be purged and preloaded by the preload job (usually within a minute).', 'wp-openspeed')],
             'minify'   => ['success', __('Request recorded: the minified copies will be rebuilt with the next full cache refresh (usually within a minute).', 'wp-openspeed')],
             'critical' => ['success', __('Request recorded: the critical CSS of the pages that changed will be rebuilt with the next full cache refresh (usually within a few minutes).', 'wp-openspeed')],
-            'url'      => ['success', __('The cached copy of that page was refreshed.', 'wp-openspeed')],
+            'url' => ['success', __('Page refresh requested. Completion has not been confirmed.', 'wp-openspeed')],
+            'flush-failed' => ['error', __('Could not flush the object cache.', 'wp-openspeed')],
+            'save-failed' => ['error', __('Could not save the settings.', 'wp-openspeed')],
+            'defaults-partial' => ['error', __('Defaults restored. Could not confirm all refresh requests. Retry the full refresh.', 'wp-openspeed')],
+            'saved-partial' => ['error', __('Settings saved. Could not confirm all refresh requests. Retry the full refresh.', 'wp-openspeed')],
             'url-bad'  => ['error', __('Invalid address: use a page of this site (for example /services/).', 'wp-openspeed')],
             'nosecret' => ['error', __('Nothing was refreshed: OPENSPEED_REFRESH_SECRET is not set in wp-config.php (see Server setup).', 'wp-openspeed')],
-            'noqueue'  => ['error', __('Could not write the request file in wp-content/uploads/wp-openspeed (check folder permissions).', 'wp-openspeed')],
+            'noqueue' => ['error', __('Could not confirm all refresh requests. Check the queue folder and the connection to the origin, then try again.', 'wp-openspeed')],
             'css'      => ['success', __('Elementor CSS marked for regeneration: each page rewrites its CSS on the next full refresh. Current files keep serving until replaced.', 'wp-openspeed')],
             'css-none' => ['error', __('Elementor is not active.', 'wp-openspeed')],
             'object'   => ['success', __('Object cache flushed.', 'wp-openspeed')],
@@ -93,12 +97,49 @@ final class OpenSpeed_Admin {
 
     // ------------------------------------------------------------------ actions
 
+    private static function result($ok, $action, $success, $failure = 'noqueue') {
+        if (!$ok) {
+            delete_transient('openspeed_lock_' . $action);
+        }
+        self::back($ok ? $success : $failure);
+    }
+
+    private static function page_url($url) {
+        if (!is_string($url) || $url === '' || strlen($url) > 500 || strpos($url, '//') === 0
+            || preg_match('/[\x00-\x20\x7f<>\\\\]/', $url)) {
+            return '';
+        }
+        $home = wp_parse_url(home_url());
+        $p = wp_parse_url($url);
+        if (!$p || empty($home['host']) || isset($p['user']) || isset($p['pass'])) {
+            return '';
+        }
+        $scheme = strtolower($home['scheme'] ?? 'https');
+        $default = $scheme === 'https' ? 443 : 80;
+        $absolute = isset($p['scheme']) || isset($p['host']);
+        if ($absolute && (strtolower($p['scheme'] ?? '') !== $scheme
+            || strcasecmp($p['host'] ?? '', $home['host']) !== 0
+            || ($p['port'] ?? $default) !== ($home['port'] ?? $default))) {
+            return '';
+        }
+        $path = '/' . ltrim($p['path'] ?? '', '/');
+        $base = rtrim($home['path'] ?? '', '/');
+        if ($base !== '' && $path !== $base && strpos($path, $base . '/') !== 0) {
+            if ($absolute) { return ''; }
+            $path = $base . $path;
+        }
+        if (preg_match('~(?:^|/)\.{1,2}(?:/|$)~', rawurldecode($path))) {
+            return '';
+        }
+        return $scheme . '://' . $home['host'] . (isset($home['port']) ? ':' . $home['port'] : '') . $path;
+    }
+
     public static function action_all() {
         self::check('all');
         if (self::throttled('all')) {
             self::back('wait');
         }
-        self::back(OpenSpeed::request_full_refresh('panel: purge all') ? 'all' : 'noqueue');
+        self::result(OpenSpeed::request_full_refresh('panel: purge all'), 'all', 'all');
     }
 
     public static function action_minify() {
@@ -106,7 +147,7 @@ final class OpenSpeed_Admin {
         if (self::throttled('minify')) {
             self::back('wait');
         }
-        self::back(OpenSpeed::request_full_refresh('panel: rebuild minified copies') ? 'minify' : 'noqueue');
+        self::result(OpenSpeed::request_full_refresh('panel: rebuild minified copies'), 'minify', 'minify');
     }
 
     public static function action_critical() {
@@ -114,7 +155,7 @@ final class OpenSpeed_Admin {
         if (self::throttled('critical')) {
             self::back('wait');
         }
-        self::back(OpenSpeed::request_full_refresh('panel: rebuild critical CSS') ? 'critical' : 'noqueue');
+        self::result(OpenSpeed::request_full_refresh('panel: rebuild critical CSS'), 'critical', 'critical');
     }
 
     public static function action_url() {
@@ -126,24 +167,18 @@ final class OpenSpeed_Admin {
             if ($id && get_post_status($id) === 'publish') {
                 $url = get_permalink($id);
             }
-        } elseif (isset($_REQUEST['url'])) {
-            $url = trim(sanitize_text_field(wp_unslash((string) $_REQUEST['url'])));
-            if ($url !== '' && $url[0] === '/') {
-                $url = home_url($url);
-            }
+        } elseif (isset($_REQUEST['url']) && is_string($_REQUEST['url'])) {
+            $url = trim(wp_unslash($_REQUEST['url'])); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- page_url validates the origin and preserves encoded paths.
         }
         // phpcs:enable
-        $p = $url ? wp_parse_url($url) : false;
-        $host = wp_parse_url(home_url(), PHP_URL_HOST);
-        if (!$p || ($p['host'] ?? '') !== $host || !in_array($p['scheme'] ?? '', ['http', 'https'], true) || strlen($url) > 500) {
+        $url = self::page_url($url);
+        if ($url === '') {
             self::back('url-bad');
         }
-        if (OpenSpeed::refresh_secret() === '') {
+        if (!OpenSpeed_Cloudflare::active() && OpenSpeed::refresh_secret() === '') {
             self::back('nosecret');
         }
-        // Without the query string: pages with ? never enter the nginx cache.
-        OpenSpeed::refresh_urls([home_url($p['path'] ?? '/')]);
-        self::back('url');
+        self::back(OpenSpeed::refresh_urls([$url]) === 1 ? 'url' : 'noqueue');
     }
 
     public static function action_css() {
@@ -169,7 +204,7 @@ final class OpenSpeed_Admin {
             }
         }
         do_action('elementor/core/files/clear_cache'); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Elementor's own hook, fired as Elementor does
-        self::back('css');
+        self::result(OpenSpeed::elementor_queued(), 'css', 'css');
     }
 
     public static function action_object() {
@@ -177,8 +212,7 @@ final class OpenSpeed_Admin {
         if (self::throttled('object')) {
             self::back('wait');
         }
-        wp_cache_flush();
-        self::back('object');
+        self::result(wp_cache_flush(), 'object', 'object', 'flush-failed');
     }
 
     public static function action_cloudflare() {
@@ -190,7 +224,7 @@ final class OpenSpeed_Admin {
         if (self::throttled('cloudflare')) {
             self::back('wait');
         }
-        self::back(OpenSpeed_Cloudflare::enqueue(null, $cf['zone']) ? 'cf-queued' : 'cf-unavailable');
+        self::result(OpenSpeed_Cloudflare::enqueue(null, $cf['zone']), 'cloudflare', 'cf-queued', 'cf-unavailable');
     }
 
     public static function action_options() {
@@ -220,16 +254,20 @@ final class OpenSpeed_Admin {
                 self::back('regex');
             }
         }
-        update_option(OpenSpeed::OPTION, $new, true);
-        OpenSpeed::request_full_refresh('panel: settings');
-        self::back('options');
+        if (!update_option(OpenSpeed::OPTION, $new, true) && get_option(OpenSpeed::OPTION, null) !== $new) {
+            self::back('save-failed');
+        }
+        $ok = OpenSpeed::request_full_refresh('panel: settings') && OpenSpeed_Cloudflare::settings_queued();
+        self::back($ok ? 'options' : 'saved-partial');
     }
 
     public static function action_defaults() {
         self::check('defaults');
-        delete_option(OpenSpeed::OPTION);
-        OpenSpeed::request_full_refresh('panel: defaults');
-        self::back('defaults');
+        if (!delete_option(OpenSpeed::OPTION) && get_option(OpenSpeed::OPTION, null) !== null) {
+            self::back('save-failed');
+        }
+        $ok = OpenSpeed::request_full_refresh('panel: defaults') && OpenSpeed_Cloudflare::settings_queued();
+        self::back($ok ? 'defaults' : 'defaults-partial');
     }
 
     // ------------------------------------------------------------------ admin bar, row action, plugin link
@@ -371,6 +409,10 @@ final class OpenSpeed_Admin {
                                 /* translators: %d: number of addresses */
                                 echo ' · ' . esc_html(sprintf(__('%d skipped (HTTP 302/403)', 'wp-openspeed'), (int) $status['omitted']));
                             }
+                            if (($status['state'] ?? '') === 'partial') {
+                                /* translators: %d: addresses remaining in the inventory */
+                                echo '<br>' . esc_html(sprintf(__('Refresh in progress. %d addresses remaining.', 'wp-openspeed'), (int) ($status['remaining'] ?? 0)));
+                            }
                             if (($status['state'] ?? '') === 'failed') {
                                 echo '<br>' . self::badge(false, __('The last refresh did not finish', 'wp-openspeed')) // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in badge()
                                     . ' <span class="ls-small">(' . esc_html((string) ($status['detail'] ?? '')) . '). ' . esc_html__('The server retries on its own.', 'wp-openspeed') . '</span>';
@@ -462,12 +504,16 @@ final class OpenSpeed_Admin {
 
                 <?php
                 $crit = OpenSpeed::critical_summary();
-                $crit_failed = ($status['critical'] ?? '') === 'failed' || (@is_file(self::status_file('critical-pending')) && @filesize(self::status_file('critical-pending')) > 0); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $crit_batch = @is_file(self::status_file('critical-batch')); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $crit_failed = !$crit_batch && (($status['critical'] ?? '') === 'failed' || (@is_file(self::status_file('critical-pending')) && @filesize(self::status_file('critical-pending')) > 0)); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
                 $crit_list = static fn($v) => implode(' · ', array_slice(array_map('strval', (array) $v), 0, 5));
                 ?>
                 <div class="ls-card">
                     <h2><?php esc_html_e('Critical CSS', 'wp-openspeed'); ?></h2>
                     <p><?php esc_html_e('Status:', 'wp-openspeed'); ?> <?php echo !empty($o['critical_css']) ? self::badge(true, __('on', 'wp-openspeed')) : self::badge(null, __('off in the settings', 'wp-openspeed')); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in badge() ?></p>
+                    <?php if ($crit_batch) : ?>
+                        <p><?php esc_html_e('Critical CSS generation will resume in the next batch.', 'wp-openspeed'); ?></p>
+                    <?php endif; ?>
                     <?php if ($crit_failed) : $nf = (int) ($crit['failures'] ?? 0); $np = (int) ($crit['pages'] ?? 0); ?>
                         <div class="notice notice-error inline"><p><strong><?php
                             echo esc_html($nf > 0 && $nf < $np

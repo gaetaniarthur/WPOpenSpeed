@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP OpenSpeed
  * Description:       Front-end performance with no public endpoints: delays JavaScript until the first visitor interaction, native lazy loading, LCP image priority, CSS and JS minified on the server, critical CSS measured on the server, and a control panel for an nginx fastcgi page cache (purge, refresh on save, full preload).
- * Version:           1.3.0
+ * Version:           1.4.0-rc.2
  * Requires at least: 6.5
  * Requires PHP:      8.1
  * Author:            WP OpenSpeed contributors
@@ -16,7 +16,7 @@
  *
  * Optional constants (wp-config.php):
  *   OPENSPEED_REFRESH_SECRET  secret header value that makes nginx refresh a cached page (32+ characters; the same
- *                              value goes into the nginx map). Without it, nothing is refreshed on save.
+ *                              value goes into the nginx map). Required to warm individual URLs on save.
  *   OPENSPEED_REFRESH_BASE    where PHP reaches nginx from the server side. Default: http://127.0.0.1
  *                              (Docker: the nginx service name, e.g. http://nginx).
  *   OPENSPEED_CACHE_HEADER    response header that carries the cache status. Default: X-OpenSpeed-Cache.
@@ -28,7 +28,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('OPENSPEED_VERSION', '1.3.0');
+define('OPENSPEED_VERSION', '1.4.0-rc.2');
 define('OPENSPEED_FILE', __FILE__);
 
 require_once __DIR__ . '/includes/class-openspeed.php';

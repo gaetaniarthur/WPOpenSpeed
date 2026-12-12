@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 1.4.0-rc.2 — local release candidate
+
+- Bypass the origin page cache for WooCommerce sessions even with Cloudflare HTML caching disabled.
+- Update the pinned Chromium build. Label generator images for scheduled cleanup exclusions, support optional Coolify retention and keep the hourly rebuild limit after recovery.
+- Let the classic stretched Elementor Pro header open on first input while the widget loads. Keep a native disclosure when scripts are unavailable. Retain focus, scroll position and expanded submenus during initialization.
+- Close an open menu when a tap outside ends without a click event. Ignore drags, canceled gestures and multi-touch.
+- Make HEAD read the GET cache entry without writing a bodyless response. Update both the HTTP and the PHP nginx snippets together. A cold HEAD will reach PHP until a GET fills the cache.
+
+## 1.4.0-rc.1 — local release candidate
+
+- Invalidate retired URLs even when Cloudflare is disabled. Install the matching nginx snippets before switching the PHP code. A cache veto or a failed nonce check prevents storage.
+- Preserve original script callbacks, native inline module ordering, responsive image selection and escaped background URLs. Skip optimization if the reader reaches its memory budget.
+- Verify the size of minified files before use and their content hashes during generation. Repair damaged copies atomically.
+- Resolve CSS URLs against their source sheets, sign the delayed JavaScript used for CSS reduction and retain critical rules when switching back to full stylesheets.
+- Resume large inventories, retry incomplete sitemaps and report incomplete jobs. Missing generator images can be rebuilt from a matching local source.
+- Preserve the site path on refresh. Report failed queue writes, allow retries and remove outstanding requests during uninstall after all workers stop.
 
 - **Cloudflare HTML cache** (optional, off by default): public canonical HTML can be cached at the edge while
   browsers revalidate. WordPress batches invalidations after advancing the nginx cache generation. Purge results and

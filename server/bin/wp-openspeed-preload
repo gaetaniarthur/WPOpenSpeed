@@ -25,7 +25,7 @@
 #   CRITICAL=auto                     auto: generate critical CSS when wp-openspeed-critical is built and prepared; 0: never
 #   CRITICAL_BIN=/usr/local/bin/wp-openspeed-critical   CRITICAL_RETRY=1800
 #   CRITICAL_INTERVAL=1800            at most one full refresh every this many seconds because of out-of-date critical CSS
-#   DELAY=0.3  MAX_URLS=5000  TIMEOUT=60            pause between pages, URL cap, seconds per request
+#   DELAY=0.3  MAX_URLS=5000  TIMEOUT=60            pause between pages, URL cap per batch, seconds per request
 #
 # Who touches what. This job runs as root, so it NEVER opens, writes or chowns anything in the WordPress tree (the web
 # server user could swap a file for a symlink there):
@@ -53,10 +53,13 @@ MINIFY="${MINIFY:-auto}"; MINIFY_BIN="${MINIFY_BIN:-/usr/local/bin/wp-openspeed-
 CRITICAL="${CRITICAL:-auto}"; CRITICAL_BIN="${CRITICAL_BIN:-/usr/local/bin/wp-openspeed-critical}"
 CRITICAL_RETRY="${CRITICAL_RETRY:-1800}"; CRITICAL_INTERVAL="${CRITICAL_INTERVAL:-1800}"
 DELAY="${DELAY:-0.3}"; MAX_URLS="${MAX_URLS:-5000}"; TIMEOUT="${TIMEOUT:-60}"
+[[ $MAX_URLS =~ ^[1-9][0-9]{0,8}$ ]] || { echo "invalid MAX_URLS" >&2; exit 2; }
 case "$MODE" in all|if-requested) ;; *) echo "usage: $0 [all|if-requested]" >&2; exit 2 ;; esac
 
 ST="$DATA_DIR/status"
 STATUS="$ST/status.json"
+CURSOR="$ST/preload-cursor"
+CRITBATCH="$ST/critical-batch"
 PENDING="$ST/renewal-pending"      # refresh asked for and not finished yet
 ATTEMPTS="$ST/attempts"            # "<failures> <next attempt> <last failure>" (epoch seconds)
 NEWREQ="$ST/new-request"           # "<when> <attempts started>": a request from WordPress after the last attempt
@@ -113,18 +116,28 @@ minify() {
 
 # Critical CSS: generated after the minified copies (the sheet addresses are final) and BEFORE the preload, so refreshed
 # pages already carry it. Only pages whose signature changed are rebuilt. A failure never blocks the preload: a page
-# without up-to-date critical CSS is served as always (the plugin checks the signature). Any non-zero exit (3 = partial)
-# is a failure: the pending mark stays until a run without failures; the pages that worked are already written.
+# without up-to-date critical CSS is served as always (the plugin checks the signature). Exit 4 means more work is scheduled.
+# Other non-zero exits (including 3) are failures: the pending mark stays until a run without failures; the pages that worked are already written.
 CRIT_STATE="off"
 critical() {   # critical [keep-pending]: on success, critical-pending is removed unless asked to keep it
   if [[ $CRITICAL == 0 ]]; then CRIT_STATE="off"; return 0; fi
-  if ! { [[ -x $CRITICAL_BIN ]] && "$CRITICAL_BIN" ready 2>/dev/null; }; then CRIT_STATE="not-installed"; return 0; fi
-  local rc=0
+  local rc=0 ready=0
+  if [[ ! -x $CRITICAL_BIN ]]; then CRIT_STATE="not-installed"; return 0; fi
+  "$CRITICAL_BIN" ready 2>/dev/null || ready=$?
+  if (( ready == 1 )); then CRIT_STATE="not-installed"; return 0; fi
   "$CRITICAL_BIN" generate >/dev/null 2>&1 || rc=$?
   if (( rc == 0 )); then
     CRIT_STATE="ok"
+    rm -f "$CRITBATCH"
     [[ ${1:-} == keep-pending ]] || rm -f "$CRITPEND"
   else
+    if (( rc == 4 )); then
+      CRIT_STATE="partial"
+      put "$CRITBATCH" "continue"
+      put "$CRITPEND" "continue"
+      return 0
+    fi
+    rm -f "$CRITBATCH"
     CRIT_STATE="failed"
     put "$CRITPEND" "$(date -u +%FT%TZ) exit $rc"
     say "critical CSS failed (exit $rc); pages without up-to-date critical CSS keep their full CSS; next attempt in ${CRITICAL_RETRY}s"
@@ -133,26 +146,28 @@ critical() {   # critical [keep-pending]: on success, critical-pending is remove
 
 # 1. New request from WordPress, consumed as the web server user (atomic mv; a request made later lands in a new
 #    file). It becomes a pending refresh here. A batch already taken (.taken) is resumed first.
-if req=$(as_web sh -c '
-    f=$1
-    if [ ! -s "$f.taken" ]; then
-      [ -s "$f" ] || exit 0
-      mv -f "$f" "$f.taken" || exit 1
+if [[ ! -s $CURSOR ]]; then
+  if req=$(as_web sh -c '
+      f=$1
+      if [ ! -s "$f.taken" ]; then
+        [ -s "$f" ] || exit 0
+        mv -f "$f" "$f.taken" || exit 1
+      fi
+      # The text is optional: the batch is always confirmed, even without a readable reason.
+      printf "request: "
+      if [ -f "$f.taken" ] && [ ! -L "$f.taken" ]; then
+        timeout 2 tail -c 256 "$f.taken" | tail -n 1
+      fi
+    ' sh "$REQUEST" 2>/dev/null); then
+    if [[ $req == "request: "* ]]; then
+      reason=$(printf '%s' "${req#request: }" | clean)
+      put "$PENDING" "${reason:-request from WordPress}"
+      put "$NEWREQ" "$(date +%s) 0"$'\n'
+      as_web rm -f "$REQUEST.taken"
     fi
-    # The text is optional: the batch is always confirmed, even without a readable reason.
-    printf "request: "
-    if [ -f "$f.taken" ] && [ ! -L "$f.taken" ]; then
-      timeout 2 tail -c 256 "$f.taken" | tail -n 1
-    fi
-  ' sh "$REQUEST" 2>/dev/null); then
-  if [[ $req == "request: "* ]]; then
-    reason=$(printf '%s' "${req#request: }" | clean)
-    put "$PENDING" "${reason:-request from WordPress}"
-    put "$NEWREQ" "$(date +%s) 0"$'\n'
-    as_web rm -f "$REQUEST.taken"
+  else
+    say "could not read the request folder as $WEB_USER"
   fi
-else
-  say "could not read the request folder as $WEB_USER"
 fi
 
 # 1b. Out-of-date critical CSS: WordPress always records it; acting on it is limited here. Within CRITICAL_INTERVAL of
@@ -197,7 +212,7 @@ if [[ "$MODE" == "if-requested" ]]; then
         touch "$MINPEND"   # the interval counts from this attempt
       fi
     fi
-    if [[ -s "$CRITPEND" ]] && (( $(date +%s) - $(stat -c %Y "$CRITPEND") >= CRITICAL_RETRY )); then
+    if [[ -s "$CRITPEND" ]] && { [[ -s "$CRITBATCH" ]] || (( $(date +%s) - $(stat -c %Y "$CRITPEND") >= CRITICAL_RETRY )); }; then
       critical keep-pending
       if [[ $CRIT_STATE == ok ]]; then
         # Cached pages are still served without the new critical CSS: a full refresh is pending. Recorded BEFORE the
@@ -224,8 +239,8 @@ status() {   # status <state> [refreshed errors detail]
   local detail=${4:-} reason=$REASON
   reason=${reason//\\/\\\\}
   reason=${reason//\"/\\\"}
-  put "$STATUS" "$(printf '{"state":"%s","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d,"omitted":%d,"minify":"%s","critical":"%s","detail":"%s"}\n' \
-    "$1" "$START" "$(date -u +%FT%TZ)" "$reason" "${2:-0}" "${3:-0}" "${OMITTED:-0}" "$MIN_STATE" "$CRIT_STATE" "${detail//\"/}")"
+  put "$STATUS" "$(printf '{"state":"%s","start":"%s","end":"%s","reason":"%s","refreshed":%d,"errors":%d,"omitted":%d,"sitemaps":%d,"remaining":%d,"minify":"%s","critical":"%s","detail":"%s"}\n' \
+    "$1" "$START" "$(date -u +%FT%TZ)" "$reason" "${2:-0}" "${3:-0}" "${OMITTED:-0}" "${MAPS:-0}" "${LEFT:-0}" "$MIN_STATE" "$CRIT_STATE" "${detail//\"/}")"
 }
 record_failure() {   # record_failure <refreshed> <errors> <detail>: counts the failure and schedules the next attempt
   local ok=$1 errors=$2 detail=$3 wait
@@ -282,34 +297,116 @@ HOST="$(printf '%s' "$SITE_URL" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')"
 PROTO="$(printf '%s' "$SITE_URL" | sed -E 's#://.*$##')"
 # Minification: copies before the preload, so refreshed pages already point to them; and again after, because page
 # builders may rewrite their CSS while pages are rendered. A minifier failure never blocks the preload.
-minify before
-critical
+PREV_HASH='' PREV_OFFSET=0 PREV_OK=0 PREV_SKIP=0 PREV_HTML=0
+if [[ -s $CURSOR ]]; then
+  read -r PREV_HASH PREV_OFFSET PREV_OK PREV_SKIP PREV_HTML MIN_STATE CRIT_STATE < "$CURSOR" || true
+else
+  minify before
+  if [[ $REASON == *" critical CSS recovered" ]]; then CRIT_STATE=ok; else critical; fi
+fi
+BASE=$(printf '%s' "$SITE_URL" | sed -E 's#^[a-zA-Z]+://[^/]+##; s#/$##')
 
 # The worker runs where nginx is reachable: here, or inside DOCKER_CONTAINER. It reads the secret from stdin (first
 # line), writes the curl header file with umask 077, and prints "ok errors omitted html stale".
-# shellcheck disable=SC2016  # expanded by the worker shell, not here
-WORKER='set -eu
+WORKER=$(cat <<'WORKER_EOF'
+set -eu
 IFS= read -r SECRET || [ -n "$SECRET" ]   # a secret file without a final newline is fine
 umask 077; HDR="$(mktemp)"; RH="$(mktemp)"; XML="$(mktemp)"; trap "rm -f \"$HDR\" \"$RH\" \"$XML\"" EXIT
 printf "X-OpenSpeed-Refresh: %s\n" "$SECRET" > "$HDR"; unset SECRET
 g(){ curl -s -m "$TIMEOUT" -H "Host: $HOST" -H "X-Forwarded-Proto: $PROTO" -H @"$HDR" -A "openspeed-preload" "$@"; }
-# 404/410: no sitemap (fine). 302/403 or a server/transport error on a sitemap: nothing would be refreshed, so it fails.
-smap(){ c="$(g -o "$XML" -w "%{http_code}" "$ORIGIN$1")" || return 1
-  case "$c" in 200) grep -oE "<loc>[^<]+" "$XML" | sed -E "s#<loc>(https?://[^/]+)?##" || true;; 301|404|410) :;; *) return 1;; esac; }
-LIST="/"
-TOP="$(smap /sitemap_index.xml)" || exit 1
-if [ -z "$TOP" ]; then TOP="$(smap /wp-sitemap.xml)" || exit 1; fi
-for sm in $TOP; do
-  case "$sm" in
-    *.xml|*.xml\?*) sub="$(smap "$sm")" || exit 1
-      LIST="$LIST $sm $(printf "%s\n" $sub | grep -viE "\.(jpe?g|png|webp|avif|gif|pdf)$" || true)";;
-    *) LIST="$LIST $sm";;
+# Accept the WordPress and Rank Math sitemap formats. Reject incomplete inventories.
+set -f
+smap() {
+  c=$(g -o "$XML" -w "%{http_code}" "$ORIGIN$1") || return 1
+  case "$c" in
+    200) ;;
+    301) [ "$1" = "$BASE/sitemap_index.xml" ] && [ "$2" = top ] && return 0; return 1;;
+    404|410) [ "$2" = top ] && return 0; return 1;;
+    *) return 1;;
   esac
-done
+  awk -v host="$HOST" -v kind="$2" '
+    BEGIN { RS=">"; depth=0 }
+    function trim(s) { sub(/^[[:space:]]+/,"",s); sub(/[[:space:]]+$/,"",s); return s }
+    function bad() { invalid=1; exit 1 }
+    {
+      x=$0
+      if (NR==1) sub(/^\357\273\277/,"",x)
+      if (x ~ /<!\[CDATA\[/) {
+        if (x !~ /^[[:space:]]*<!\[CDATA\[.*\]\]$/ || stack[depth]!="loc") bad()
+        sub(/^[[:space:]]*<!\[CDATA\[/,"",x); sub(/\]\]$/,"",x)
+        cdata=x; next
+      }
+      i=index(x,"<")
+      if (!i) { if (trim(x)!="") bad(); next }
+      value=trim(substr(x,1,i-1)); tag=trim(substr(x,i+1))
+      if (tag ~ /</ || tag=="") bad()
+      if (value!="" && depth<=2) bad()
+      if (tag ~ /^\?xml([-[:space:]].*)?\?$/ && !root) next
+      if (tag ~ /^!--.*--$/) next
+      if (substr(tag,1,1)=="/") {
+        if (!depth || substr(tag,2)!=stack[depth]) bad()
+        if (depth==3 && stack[3]=="loc") {
+          if (cdata!="") { if (value!="") bad(); value=trim(cdata); cdata="" }
+          else gsub(/&amp;/,"\\&",value)
+          if (++locs!=1 || !length(value) || value ~ /[[:space:][:cntrl:]<>\\]/) bad()
+          if (sub(/^https?:\/\//,"",value)) {
+            j=index(value,"/"); if (!j || tolower(substr(value,1,j-1))!=tolower(host)) bad()
+            value=substr(value,j)
+          }
+          if (value !~ /^\// || value ~ /^\/\//) bad()
+          if (root=="sitemapindex" || tolower(value) !~ /\.(jpeg|jpg|png|webp|avif|gif|pdf)$/) print value
+        }
+        if (depth==2 && locs!=1) bad()
+        depth--; next
+      }
+      if (depth==3 && stack[3]=="loc") bad()
+      empty=sub(/\/$/,"",tag); sub(/[[:space:]].*$/,"",tag)
+      if (!depth) {
+        if (root || (tag!="urlset" && (tag!="sitemapindex" || kind!="top"))) bad()
+        root=tag; print tag
+      } else if (depth==1) {
+        if (empty || tag!=(root=="urlset" ? "url" : "sitemap")) bad()
+        locs=0
+      } else if (depth==2 && tag=="loc" && empty) bad()
+      if (!empty) stack[++depth]=tag
+    }
+    END { if (invalid || depth || !root || cdata!="") exit 1 }
+  ' "$XML" || return 1
+  tr -d "[:space:]" < "$XML" | tail -c 1 | grep -q ">"
+}
+TOP=$(smap "$BASE/sitemap_index.xml" top) || exit 1
+if [ -z "$TOP" ]; then TOP=$(smap "$BASE/wp-sitemap.xml" top) || exit 1; fi
+LIST="$BASE/"
+maps=0
+if [ -n "$TOP" ]; then
+  maps=1
+  set -- $TOP
+  kind=$1; shift
+  if [ "$kind" = sitemapindex ]; then
+    for sm in "$@"; do
+      sub=$(smap "$sm" child) || exit 1
+      maps=$((maps+1))
+      LIST="$LIST $sm ${sub#urlset}"
+    done
+  else
+    LIST="$LIST $*"
+  fi
+fi
 lhdr="$(printf "%s" "$CACHE_HEADER" | tr "A-Z" "a-z"):"
 ok=0; err=0; omitted=0; html=0; stale=0; n=0
-for p in $(printf "%s\n" $LIST | awk "NF && !seen[\$0]++"); do
-  n=$((n+1)); [ "$n" -le "$MAX_URLS" ] || break
+LIST=$(printf "%s\n" $LIST | awk 'NF && !seen[$0]++')
+hash=$(printf "%s" "$LIST" | sha256sum) || exit 1
+hash=${hash%% *}
+set -- $LIST
+total=$#
+if [ "$hash" = "$PREV_HASH" ] && [ "$PREV_OFFSET" -lt "$total" ]; then
+  n=$PREV_OFFSET; shift "$n"
+  ok=$PREV_OK; omitted=$PREV_SKIP; html=$PREV_HTML
+fi
+stop=$((n+MAX_URLS))
+for p in "$@"; do
+  [ "$n" -lt "$stop" ] || break
+  n=$((n+1))
   : > "$RH"
   c="$(g -o /dev/null -D "$RH" -w "%{http_code}" "$ORIGIN$p" || echo 000)"
   cs="$(tr -d "\r" < "$RH" | awk -v h="$lhdr" "tolower(\$1) == h { s = toupper(\$2) } END { print s }")"
@@ -320,8 +417,11 @@ for p in $(printf "%s\n" $LIST | awk "NF && !seen[\$0]++"); do
   case "$c:$ct" in 200:text/html|200:text/html\;*) html=$((html+1));; esac
   sleep "$DELAY"
 done
-echo "$ok $err $omitted $html $stale"'
-VARS=(HOST="$HOST" PROTO="$PROTO" ORIGIN="$ORIGIN" TIMEOUT="$TIMEOUT" DELAY="$DELAY" MAX_URLS="$MAX_URLS" CACHE_HEADER="$CACHE_HEADER")
+echo "$ok $err $omitted $html $stale $hash $n $total $maps"
+WORKER_EOF
+)
+VARS=(BASE="$BASE" PREV_HASH="$PREV_HASH" PREV_OFFSET="$PREV_OFFSET" PREV_OK="$PREV_OK" PREV_SKIP="$PREV_SKIP" PREV_HTML="$PREV_HTML"
+      HOST="$HOST" PROTO="$PROTO" ORIGIN="$ORIGIN" TIMEOUT="$TIMEOUT" DELAY="$DELAY" MAX_URLS="$MAX_URLS" CACHE_HEADER="$CACHE_HEADER")
 set +e
 if [[ -n "$DOCKER_CONTAINER" ]]; then
   DOCKER_ENV=()
@@ -332,23 +432,32 @@ else
 fi
 rc=$?
 set -e
-if [[ $rc -ne 0 || ! $RES =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+if [[ $rc -ne 0 || ! $RES =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [a-f0-9]{64}\ [0-9]+\ [0-9]+\ [0-9]+$ ]]; then
   fail_run 0 0 "preload did not finish (code $rc: nginx, the sitemap or the transport failed)"
 fi
-read -r OK ERR OMITTED HTML STALE <<<"$RES"
+read -r OK ERR OMITTED HTML STALE HASH OFFSET TOTAL MAPS <<<"$RES"
+LEFT=$((TOTAL - OFFSET))
 if (( STALE > 0 )); then
   fail_run "$OK" "$(( ERR + STALE ))" "$STALE URLs came from the old cache (does the nginx refresh secret match SECRET_FILE?)"
 fi
 if (( ERR > 0 )); then
   fail_run "$OK" "$ERR" "some pages could not be refreshed"
 fi
+if (( LEFT > 0 )); then
+  put "$CURSOR" "$HASH $OFFSET $OK $OMITTED $HTML $MIN_STATE $CRIT_STATE"$'\n'
+  status partial "$OK" 0 "$OFFSET of $TOTAL processed"
+  rm -f "$RUNNING" "$NEWREQ" "$ATTEMPTS"
+  echo "partial=$OFFSET/$TOTAL remaining=$LEFT"
+  exit 0
+fi
 if (( HTML == 0 )); then
+  rm -f "$CURSOR"
   fail_run "$OK" "$ERR" "no HTML page answered 200 to the preload"
 fi
 minify after
 [[ $MIN_STATE == ok ]] && rm -f "$MINPEND"
 [[ $MIN_STATE == failed ]] && touch "$MINPEND"
 status ok "$OK" "$ERR" ""
-rm -f "$RUNNING" "$NEWREQ" "$ATTEMPTS" "$PENDING"   # only after publishing the result
+rm -f "$CURSOR" "$RUNNING" "$NEWREQ" "$ATTEMPTS" "$PENDING"   # only after publishing the result
 say "$MODE: refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE critical=$CRIT_STATE"
 echo "refreshed=$OK errors=$ERR omitted=$OMITTED minify=$MIN_STATE critical=$CRIT_STATE"

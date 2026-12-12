@@ -15,6 +15,13 @@ WEB_USER=www-data
 #CRITICAL_UID=64991
 #CRITICAL_RETRY=1800
 #CRITICAL_INTERVAL=1800
+# Optional local source for rebuilding the exact approved generator image if it disappears.
+#CRITICAL_SOURCE=/opt/WPOpenSpeed/server/critical
+# Opt in before building if Coolify excludes images labeled coolify.managed=true from cleanup.
+#CRITICAL_COOLIFY=0
+#CRITICAL_BATCH_SIZE=0
+# Maximum number of addresses per preload batch. The queue timer continues the inventory.
+#MAX_URLS=5000
 # Another Docker network for the generator (default: the nginx container's, or the host network):
 #CRITICAL_NETWORK=my-site_default
 #CRITICAL_ORIGIN=http://nginx

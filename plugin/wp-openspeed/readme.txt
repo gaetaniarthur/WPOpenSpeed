@@ -1,10 +1,9 @@
 === WP OpenSpeed ===
-Contributors: (add your WordPress.org username)
 Tags: performance, cache, nginx, lazy load, delay javascript
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.3.0
+Stable tag: 1.4.0-rc.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -51,9 +50,25 @@ The HTML optimizations do. The page cache panel needs nginx with the provided co
 
 = Where are the settings stored? =
 
-In one autoloaded option, openspeed_options. Uninstalling the plugin removes it and the request folder.
+In one autoloaded option, openspeed_options. Stop the server jobs before uninstalling. Uninstall removes the option and pending requests. The request directory can retain custom files and a disabled cache generation marker for nginx.
 
 == Changelog ==
+
+= 1.4.0-rc.2 =
+* Open compatible Elementor Pro navigation menus during delayed startup, with native navigation if scripting is unavailable.
+* Close the menu on an outside tap even when the browser sends no click event.
+* Share the GET cache entry with HEAD while preventing empty writes. Both nginx snippets must be updated together.
+* Bypass page caching for WooCommerce sessions with or without edge caching.
+* Update Chromium and support image retention during scheduled cleanup. Rebuild the server generator after updating.
+
+= 1.4.0-rc.1 =
+* Local release candidate. Optional optimizations remain opt-in.
+* Added image dimensions, measured backgrounds, used CSS, preconnect, link prefetch and optional Cloudflare HTML caching.
+* Retired URLs invalidate the origin cache even when edge caching is off. Update the matching nginx configuration.
+* Preserve script events, responsive images and CSS resource paths. Use the full page when the HTML reader reaches its memory budget.
+* Verify generated copies, retry incomplete sitemap inventories and resume long server jobs in batches.
+* Report unconfirmed refresh requests in the dashboard. Stop server jobs before uninstalling.
+* Upgrade the companion server scripts and rebuild the critical CSS generator before enabling the new options.
 
 = 1.3.0 =
 * Security: every change to the page now goes through an HTML reader that follows the browser's tokenizer rules. Text that only looked like a tag (a <link> inside a script string or a comment, a <script> or <!-- inside an attribute, a </head> inside a string) was being rewritten, changing the JavaScript visitors got, or hid real stylesheets from the critical CSS checks.

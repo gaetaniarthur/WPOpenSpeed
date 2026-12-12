@@ -84,17 +84,12 @@ final class OpenSpeed {
         add_action('template_redirect', [__CLASS__, 'maybe_buffer'], PHP_INT_MAX);
         // Page cache: refresh what changed.
         OpenSpeed_Cloudflare::init();
-        if (OpenSpeed_Cloudflare::active()) {
-            add_action('wp_after_insert_post', static fn($id, $post, $update, $before) => self::on_save_post($id, $post, $update, $before), 99, 4);
-            add_action('deleted_post', [OpenSpeed_Cloudflare::class, 'post_deleted']);
-        } else {
-            add_action('save_post', [__CLASS__, 'on_save_post'], 99, 3);
-            add_action('deleted_post', static fn() => self::request_full_refresh('post deleted'));
-        }
+        add_action('wp_after_insert_post', [__CLASS__, 'on_save_post'], 99, 4);
+        add_action('deleted_post', [OpenSpeed_Cloudflare::class, 'post_deleted']);
         add_action('wp_update_nav_menu', static fn() => self::request_full_refresh('menu'));
         add_action('customize_save_after', static fn() => self::request_full_refresh('customizer'));
         add_action('switch_theme', static fn() => self::request_full_refresh('theme'));
-        add_action('elementor/core/files/clear_cache', static fn() => self::request_full_refresh('elementor css'));
+        add_action('elementor/core/files/clear_cache', static fn() => self::$elementor_queued = self::request_full_refresh('elementor css'));
         add_action('comment_post', static function ($id, $approved) {
             if ($approved === 1 && ($c = get_comment($id))) {
                 self::refresh_urls([get_permalink($c->comment_post_ID)]);
@@ -152,6 +147,8 @@ final class OpenSpeed {
             if (is_string($html) && !empty($o['preload_links'])) {
                 $html = self::preload_links($html);
             }
+        } catch (\OverflowException $e) {
+            return $original;   // Reader budget exceeded. Discard every partial edit.
         } catch (\Throwable $e) {
             error_log('wp-openspeed: optimization aborted: ' . $e->getMessage()); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
             return $original;
@@ -209,12 +206,21 @@ final class OpenSpeed {
         if ($last !== null && $last[0] === $html) {
             return $last[1];
         }
-        $r = self::read_html_now($html);
+        // Drop the old tree before allocating the next one. Keep room for decoded values, edits and output.
+        $last = null;
+        $limit = strtoupper(trim((string) ini_get('memory_limit')));
+        $bytes = (float) $limit * (['K' => 1024, 'M' => 1048576, 'G' => 1073741824][substr($limit, -1)] ?? 1);
+        $budget = $bytes > 0 ? $bytes - 12582912 - 8 * strlen($html) : PHP_INT_MAX;
+        $estimate = substr_count($html, '<') - substr_count($html, '<!');
+        if ($estimate > 100000 || memory_get_usage(true) + 3072 * $estimate > $budget) {
+            throw new \OverflowException();
+        }
+        $r = self::read_html_now($html, $budget);
         $last = [$html, $r];
         return $r;
     }
 
-    private static function read_html_now($h) {
+    private static function read_html_now($h, $budget) {
         $n = strlen($h);
         $i = 0;
         $tags = [];
@@ -231,7 +237,11 @@ final class OpenSpeed {
             $p = strpos($h, $needle, min($from, $n));
             return $p === false ? $n : $p + strlen($needle);
         };
+        $step = 0;
         while ($i < $n) {
+            if ((++$step & 31) === 0 && ($step > 100000 || memory_get_usage(true) > $budget)) {
+                throw new \OverflowException();
+            }
             $lt = strpos($h, '<', $i);
             if ($lt === false) {
                 break;
@@ -377,6 +387,9 @@ final class OpenSpeed {
             }
             if ($h[$j] === '>') {
                 return [$name, $j + 1, $at, $s > 0 && $h[$j - 1] === '/', $list];
+            }
+            if (count($list) >= 256) {
+                throw new \OverflowException();
             }
             $a = $j;
             $j += 1 + ($j + 1 < $n ? strcspn($h, $ws . '/>=', $j + 1) : 0);
@@ -542,10 +555,15 @@ final class OpenSpeed {
             return $html;
         }
         $exclusions = self::list_option('delay_exclusions');
+        $menu = false; $header = false; $head = null; $widgets = [];
         $n = 0;
         $edits = [];
         $tags = $d['tags'];
         foreach ($tags as $k => $t) {
+            if ($t['n'] === 'head' && $t['r'] && $t['x']) { $head = $t['i']; }
+            if ($t['n'] === 'header' && $t['r']) { $header = !$t['x']; }
+            if ($header && $head !== null && $t['n'] === 'div' && $t['r'] && !$t['x']
+                && ($t['a']['data-widget_type'][3] ?? '') === 'nav-menu.default') { $widgets[] = $k; }
             if ($t['n'] !== 'script' || $t['x'] || !$t['r'] || !isset($t['c'])) {
                 continue;
             }
@@ -557,6 +575,11 @@ final class OpenSpeed {
             $attrs = substr($html, $t['i'] + 7, $t['f'] - 1 - ($t['i'] + 7));
             $body = substr($html, $t['c'][0], $t['c'][1] - $t['c'][0]);
             $type = strtolower(trim($at['type'][3] ?? ''));
+            // Dynamically inserted inline modules emit no load event. Keeping only the module native would run
+            // it before delayed dependencies, so leave script scheduling to the browser for this page.
+            if ($type === 'module' && !isset($at['src']) && trim($body) !== '') {
+                return $html;
+            }
             if (($type !== '' && !in_array($type, ['text/javascript', 'module', 'application/javascript'], true)) || isset($at['data-openspeed-nodelay'])) {
                 continue;
             }
@@ -579,13 +602,265 @@ final class OpenSpeed {
                 }
             }
             $extra = ' type="text/openspeed-delayed"' . ($type === 'module' ? ' data-openspeed-type="module"' : '');
+            if (($at['id'][3] ?? '') === 'pro-elements-handlers-js'
+                || strpos($src, '/elementor-pro/assets/js/elements-handlers') !== false) { $menu = true; }
             $n++;
             $edits[] = [$t['i'], $t['f'] - $t['i'], '<script' . $extra . substr($tag, 7)];
+        }
+        if ($menu && $widgets) {
+            $edits = array_merge($edits, self::elementor_menu($html, $tags, $widgets, $head));
         }
         if ($n > 0) {   // the loader before the real </body> (without one, at the end)
             $edits[] = [self::body_end($d) ?? strlen($html), 0, self::loader_js()];
         }
-        return self::apply_edits($html, $edits);
+        if (!$edits) { return $html; }
+        // Build once from disjoint ranges. A conflicting edit leaves the original page intact.
+        usort($edits, static fn($a, $b) => ($a[0] <=> $b[0]) ?: ($a[1] <=> $b[1]));
+        $out = '';
+        $pos = 0;
+        foreach ($edits as [$start, $length, $replacement]) {
+            if ($start < $pos) { return $html; }
+            $out .= substr($html, $pos, $start - $pos) . $replacement;
+            $pos = $start + $length;
+        }
+        return $out . substr($html, $pos);
+    }
+
+    // Only the horizontal, stretched Elementor Pro header with its delayed widget script.
+    // Keep the original links. Native disclosure is also the fallback if scripting is unavailable.
+    private static function elementor_menu($html, $tags, $widgets, $head) {
+        $edits = [];
+        $has = static function ($tag, $class) {
+            return strpos(' ' . ($tag['a']['class'][3] ?? '') . ' ', ' ' . $class . ' ') !== false;
+        };
+        foreach ($widgets as $i) {
+            $t = $tags[$i];
+            if (!$has($t, 'elementor-widget-nav-menu') || !$has($t, 'elementor-nav-menu--toggle')
+                || !$has($t, 'elementor-nav-menu--stretch') || !$has($tags[$i + 1] ?? [], 'elementor-nav-menu--main')
+                || !$has($tags[$i + 1] ?? [], 'elementor-nav-menu--layout-horizontal')) { continue; }
+            $j = $i + 1;
+            if ($tags[$j]['n'] !== 'nav' || $tags[$j]['x']) { continue; }
+            while (isset($tags[++$j]) && $tags[$j]['n'] !== 'nav') {
+                if (in_array($tags[$j]['n'], ['script', 'template', 'div', 'header'], true)) { continue 2; }
+            }
+            if (empty($tags[$j]['x'])) { continue; }
+            $b = $tags[++$j] ?? null;
+            if (!$b || !$b['r'] || $b['x'] || $b['n'] !== 'div' || ($b['a']['class'][3] ?? '') !== 'elementor-menu-toggle'
+                || ($b['a']['role'][3] ?? '') !== 'button' || ($b['a']['tabindex'][3] ?? '') !== '0'
+                || ($b['a']['aria-expanded'][3] ?? '') !== 'false' || empty($b['a']['aria-label'][3])
+                || count($b['l']) !== 5) { continue; }
+            while (isset($tags[++$j]) && $tags[$j]['n'] !== 'div') {
+                if (!in_array($tags[$j]['n'], ['svg','path','g','i','span'], true)) { continue 2; }
+            }
+            $end = $tags[$j] ?? null;
+            $nav = $tags[++$j] ?? null;
+            if (!$end || !$end['x'] || !$end['r'] || !$nav || !$nav['r'] || $nav['x'] || $nav['n'] !== 'nav'
+                || !$has($nav, 'elementor-nav-menu--dropdown') || !$has($nav, 'elementor-nav-menu__container')
+                || ($nav['a']['aria-hidden'][3] ?? '') !== 'true' || count($nav['l']) !== 2
+                || ($tags[$j + 1]['n'] ?? '') !== 'ul' || !$has($tags[$j + 1], 'elementor-nav-menu')) { continue; }
+            // Removing tabindex=-1 makes every link reachable without the widget's JS, including nested links.
+            $links = [];
+            while (isset($tags[++$j]) && $tags[$j]['n'] !== 'nav') {
+                $item = $tags[$j];
+                if (!in_array($item['n'], ['ul','li','a','span','i','svg','path','g'], true)) { continue 2; }
+                if ($item['n'] === 'a' && !$item['x'] && $item['r']) {
+                    if (($item['a']['tabindex'][3] ?? '') !== '-1' || !isset($item['a']['href'])) { continue 2; }
+                    foreach ($item['l'] as [$name, $start, $stop]) {
+                        if ($name === 'tabindex') { $links[] = [$start, $stop]; }
+                    }
+                }
+            }
+            $last = $tags[$j] ?? null;
+            if (!$links || !$last || !$last['x'] || !$last['r'] || ($tags[$j - 1]['n'] ?? '') !== 'ul'
+                || !$tags[$j - 1]['x'] || ($tags[$j + 1]['n'] ?? '') !== 'div' || !$tags[$j + 1]['x']) { continue; }
+            $label = htmlspecialchars($b['a']['aria-label'][3], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+            $menu = '<details data-osp-menu><summary class="elementor-menu-toggle" aria-label="' . $label . '">'
+                . substr($html, $b['f'], $end['i'] - $b['f']) . '</summary>'
+                . '<nav class="elementor-nav-menu--dropdown elementor-nav-menu__container" data-osp-dropdown>';
+            $pos = $nav['f'];
+            foreach ($links as [$start, $stop]) {
+                $menu .= substr($html, $pos, $start - $pos);
+                $pos = $stop;
+            }
+            $menu .= substr($html, $pos, $last['f'] - $pos) . '</details>';
+            if (!$edits) { $edits[] = [$head, 0, self::elementor_menu_css()]; }
+            $edits[] = [$b['i'], $last['f'] - $b['i'], $menu . self::elementor_menu_js()];
+        }
+        return $edits;
+    }
+
+    private static function elementor_menu_css() {
+        return <<<'CSS'
+<style data-osp-nav>
+details[data-osp-menu]{margin:0;padding:0;border:0}
+details[data-osp-menu]>nav.elementor-nav-menu__container.elementor-nav-menu--dropdown{transition:none}
+details[data-osp-menu]>summary{list-style:none}
+details[data-osp-menu]>summary.elementor-menu-toggle{color:ButtonText;background:ButtonFace}
+details[data-osp-menu]>summary.elementor-menu-toggle svg{fill:currentColor}
+details[data-osp-menu]>summary::-webkit-details-marker{display:none}
+details[data-osp-menu][open]>summary .elementor-menu-toggle__icon--open{display:none}
+details[data-osp-menu][open]>summary .elementor-menu-toggle__icon--close{display:block}
+.elementor-nav-menu--toggle details[data-osp-menu][open]>summary.elementor-menu-toggle+nav.elementor-nav-menu--dropdown.elementor-nav-menu__container{position:fixed;left:0;right:0;top:min(20vh,110px);width:100%;max-height:calc(95vh - min(20vh,110px));transform:none;overflow:auto}
+details[data-osp-menu][open]>nav .sub-menu,
+nav[data-osp-wait] .sub-menu[data-osp-expanded]{display:block!important;position:static;width:100%}
+nav[data-osp-wait] .sub-menu:not([data-osp-expanded]){display:none!important}
+.elementor-active+nav[data-osp-wait]{transition:none}
+nav[data-osp-dropdown] .sub-arrow svg,nav[data-osp-dropdown] .sub-arrow svg *{pointer-events:none}
+header .elementor-widget-nav-menu .elementor-nav-menu--main:has(~ [data-osp-menu],~ [data-osp-dropdown])>ul.elementor-nav-menu:not([data-smartmenus-id]) li:is(:hover,:focus-within)>ul.sub-menu{display:block;position:absolute;top:100%;left:0;z-index:10000}
+header .elementor-widget-nav-menu .elementor-nav-menu--main:has(~ [data-osp-menu],~ [data-osp-dropdown])>ul.elementor-nav-menu:not([data-smartmenus-id]) ul li:is(:hover,:focus-within)>ul.sub-menu{top:0;left:100%}
+</style>
+CSS;
+    }
+
+    private static function elementor_menu_js() {
+        return <<<'JS'
+<script data-openspeed-nodelay>
+(function(){
+    const box = document.currentScript.previousElementSibling;
+    if (!box || !box.matches('details[data-osp-menu]')) return;
+    const summary = box.firstElementChild, nav = box.lastElementChild, list = nav.firstElementChild;
+    const button = document.createElement('div');
+    button.className = summary.className;
+    button.setAttribute('role','button');
+    button.setAttribute('aria-label',summary.getAttribute('aria-label'));
+    button.tabIndex = 0;
+    const ready = () => list.hasAttribute('data-smartmenus-id');
+    const opened = () => button.classList.contains('elementor-active');
+    const branches = Array.from(list.querySelectorAll('ul.sub-menu'));
+    const parent = ul => ul.previousElementSibling;
+    if (branches.some(ul=>!parent(ul) || !parent(ul).matches('a'))) return;
+    function fold(ul, show) {
+        ul.toggleAttribute('data-osp-expanded', show);
+        ul.setAttribute('aria-hidden', String(!show));
+        parent(ul).setAttribute('aria-expanded', String(show));
+    }
+    function fit() {
+        if (!opened() || ready()) return;
+        const rect = button.getBoundingClientRect();
+        const container = nav.offsetParent;
+        if (!container) return;
+        const bounds = container.getBoundingClientRect();
+        const width = document.documentElement.clientWidth;
+        if (getComputedStyle(nav).direction==='rtl') nav.style.right = (bounds.right-width)+'px';
+        else nav.style.left = -bounds.left+'px';
+        nav.style.width = width+'px';
+        nav.style.top = (rect.bottom-bounds.top)+'px';
+        nav.style.setProperty('--menu-height', Math.max(100,window.innerHeight-rect.bottom-10)+'px');
+    }
+    function setOpen(show) {
+        button.classList.toggle('elementor-active',show);
+        button.setAttribute('aria-expanded',String(show));
+        nav.setAttribute('aria-hidden',String(!show));
+        if (show) fit();
+        else if (!ready()) branches.forEach(ul=>fold(ul,false));
+    }
+    function toggle(event) {
+        if (ready()) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setOpen(!opened());
+    }
+    function branch(event) {
+        if (ready()) return;
+        const a = event.target.closest('a');
+        if (!a || !nav.contains(a)) return;
+        const ul = a.nextElementSibling;
+        if (branches.includes(ul)) {
+            const show = !ul.hasAttribute('data-osp-expanded');
+            if (!show && !event.target.closest('.sub-arrow')) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            branches.forEach(b=>{if (!b.contains(a)) fold(b,false);});
+            fold(ul,show);
+        } else setOpen(false);
+    }
+    function close() {
+        if (!opened()) return;
+        setOpen(false);
+    }
+    function key(event) {
+        if (event.key==='Escape' && opened()) {
+            event.preventDefault();
+            close();
+            button.focus();
+        }
+    }
+    function release() {
+        if (!ready()) return;
+        observer.disconnect();
+        button.removeEventListener('click',toggle,true);
+        nav.removeEventListener('click',branch,true);
+        const scroll = nav.scrollTop;
+        nav.removeAttribute('data-osp-wait');
+        const main = button.previousElementSibling && button.previousElementSibling.firstElementChild;
+        const jq = window.jQuery;
+        if (main && main.hasAttribute('data-smartmenus-id') && jq && jq.fn.smartmenus) {
+            const activeItems = main.querySelectorAll('li:focus-within>a.has-submenu,li:hover>a.has-submenu');
+            activeItems.forEach(a => {
+                jq(main).smartmenus('itemActivate', jq(a));
+                jq(a.nextElementSibling).stop(true,true);
+            });
+            if (activeItems.length) main.addEventListener('mouseleave',()=>{
+                if (!main.contains(document.activeElement)) jq(main).smartmenus('menuHideAll');
+            },{once:true});
+        }
+        const active = branches.filter(ul=>ul.hasAttribute('data-osp-expanded'));
+        active.forEach(ul=>ul.removeAttribute('data-osp-expanded'));
+        if (opened() && jq && jq.fn.smartmenus) {
+            active.forEach(ul=>{
+                jq(list).smartmenus('itemActivate',jq(parent(ul)));
+                jq(ul).stop(true,true);
+            });
+            nav.scrollTop = scroll;
+        }
+    }
+    function syncFocus() {
+        const hidden = nav.getAttribute('aria-hidden')==='true';
+        nav.toggleAttribute('inert',hidden);
+        if (hidden) nav.style.removeProperty('--menu-height');
+    }
+    new MutationObserver(syncFocus).observe(nav,{attributes:true,attributeFilter:['aria-hidden']});
+    const observer = new MutationObserver(release);
+    observer.observe(list,{attributes:true,attributeFilter:['data-smartmenus-id']});
+    button.addEventListener('click',toggle,true);
+    button.addEventListener('keydown',e=>{if (e.key===' ') e.preventDefault();});
+    button.addEventListener('keyup',e=>{
+        if (!ready() && (e.key==='Enter' || e.key===' ')) toggle(e);
+    },true);
+    nav.addEventListener('click',branch,true);
+    document.addEventListener('keydown',key);
+    const outside = target => !button.contains(target) && !nav.contains(target);
+    document.addEventListener('click',e=>{if (outside(e.target)) close();});
+    // WebKit may omit click on non-interactive content. Ignore scrolling and multi-touch.
+    let tap;
+    document.addEventListener('pointerdown',e=>{
+        tap = e.isPrimary && e.pointerType==='touch' && opened() && outside(e.target)
+            ? {id:e.pointerId,x:e.clientX,y:e.clientY} : null;
+    },true);
+    document.addEventListener('pointercancel',()=>{tap=null;},true);
+    document.addEventListener('pointerup',e=>{
+        const start = tap;
+        tap = null;
+        if (start && start.id===e.pointerId && outside(e.target)
+            && Math.hypot(e.clientX-start.x,e.clientY-start.y)<=10) close();
+    },true);
+    window.addEventListener('resize',()=>{
+        if (!opened()) return;
+        if (!button.getClientRects().length) close();
+        else fit();
+    });
+    list.querySelectorAll('a[href]').forEach(a=>{a.tabIndex=0;});
+    const initial = box.open;
+    const focused = document.activeElement===summary;
+    while (summary.firstChild) button.appendChild(summary.firstChild);
+    nav.setAttribute('data-osp-wait','');
+    box.replaceWith(button,nav);
+    setOpen(initial);
+    syncFocus();
+    if (focused) button.focus();
+})();
+</script>
+JS;
     }
 
     /**
@@ -594,7 +869,7 @@ final class OpenSpeed {
      * for code that registered them, and runs tag managers (GTM/gtag) last.
      */
     private static function loader_js() {
-        return '<script data-openspeed-nodelay>(function(){var E=["keydown","mousedown","mousemove","touchmove","touchstart","touchend","wheel"],f=!1;function g(){if(f)return;f=!0;E.forEach(function(e){removeEventListener(e,g,{passive:!0})});var q0=[].slice.call(document.querySelectorAll("script[type=\\"text/openspeed-delayed\\"]")),tm=function(s){return /googletagmanager|gtm\\.start|gtag\\(/.test((s.getAttribute("data-openspeed-src")||"")+s.text)},q=q0.filter(function(s){return !tm(s)}).concat(q0.filter(tm)),d=[],l=[],dA=document.addEventListener,wA=window.addEventListener;q.forEach(function(s){var u=s.getAttribute("data-openspeed-src");if(!u||s.getAttribute("data-openspeed-type")==="module")return;var p=document.createElement("link");p.rel="preload";p.as="script";p.href=u;var co=s.getAttribute("crossorigin");if(co!==null)p.setAttribute("crossorigin",co);var ig=s.getAttribute("integrity");if(ig)p.integrity=ig;document.head.appendChild(p)});document.addEventListener=function(t,h,o){if(t==="DOMContentLoaded"||t==="readystatechange"){d.push([this,t,h]);return}return dA.call(this,t,h,o)};window.addEventListener=function(t,h,o){if(t==="load"){l.push([this,t,h]);return}if(t==="DOMContentLoaded"){d.push([this,t,h]);return}return wA.call(this,t,h,o)};var J=window.jQuery,rq=[],oR=J&&J.fn&&J.fn.ready;if(oR){J.fn.ready=function(h){rq.push(h);return this}}function c(x){try{var h=x[2];(typeof h==="function"?h:h.handleEvent.bind(h)).call(x[0],new Event(x[1]))}catch(e){console.error(e)}}(function n(){var s=q.shift();if(s&&s.hasAttribute("nomodule")&&"noModule"in HTMLScriptElement.prototype){s.parentNode.removeChild(s);return n()}if(!s){document.addEventListener=dA;window.addEventListener=wA;if(oR){J.fn.ready=oR;rq.forEach(function(h){try{h.call(document,J)}catch(e){console.error(e)}})}d.forEach(c);l.forEach(c);return}var k=document.createElement("script");for(var i=0;i<s.attributes.length;i++){var a=s.attributes[i];if(a.name==="type"||a.name==="data-openspeed-src"||a.name==="data-openspeed-type")continue;k.setAttribute(a.name,a.value)}var ty=s.getAttribute("data-openspeed-type");if(ty)k.type=ty;var u=s.getAttribute("data-openspeed-src");if(u){var ok=!1,t,end=function(){if(ok)return;ok=!0;clearTimeout(t);n()};k.async=!0;k.onload=k.onerror=end;t=setTimeout(function(){console.warn("wp-openspeed: slow script, moving on: "+u);end()},8000);k.src=u;s.parentNode.replaceChild(k,s)}else{k.text=s.text;s.parentNode.replaceChild(k,s);n()}})()}E.forEach(function(e){addEventListener(e,g,{passive:!0})})})();</script>';
+        return '<script data-openspeed-nodelay>(function(){var E=["keydown","mousedown","mousemove","touchmove","touchstart","touchend","wheel"],f=!1;function g(){if(f)return;f=!0;E.forEach(function(e){removeEventListener(e,g,{passive:!0})});var q0=[].slice.call(document.querySelectorAll("script[type=\\"text/openspeed-delayed\\"]")),tm=function(s){return /googletagmanager|gtm\\.start|gtag\\(/.test((s.getAttribute("data-openspeed-src")||"")+s.text)},q=q0.filter(function(s){return !tm(s)}).concat(q0.filter(tm)),d=[],l=[],dA=document.addEventListener,wA=window.addEventListener;q.forEach(function(s){var u=s.getAttribute("data-openspeed-src");if(!u||s.getAttribute("data-openspeed-type")==="module")return;var p=document.createElement("link");p.rel="preload";p.as="script";p.href=u;var co=s.getAttribute("crossorigin");if(co!==null)p.setAttribute("crossorigin",co);var ig=s.getAttribute("integrity");if(ig)p.integrity=ig;document.head.appendChild(p)});document.addEventListener=function(t,h,o){if(t==="DOMContentLoaded"||t==="readystatechange"){d.push([this,t,h]);return}return dA.call(this,t,h,o)};window.addEventListener=function(t,h,o){if(t==="load"){l.push([this,t,h]);return}if(t==="DOMContentLoaded"){d.push([this,t,h]);return}return wA.call(this,t,h,o)};var J=window.jQuery,rq=[],oR=J&&J.fn&&J.fn.ready;if(oR){J.fn.ready=function(h){rq.push(h);return this}}function c(x){try{var h=x[2];(typeof h==="function"?h:h.handleEvent.bind(h)).call(x[0],new Event(x[1]))}catch(e){console.error(e)}}(function n(){var s=q.shift();if(s&&s.hasAttribute("nomodule")&&"noModule"in HTMLScriptElement.prototype){s.parentNode.removeChild(s);return n()}if(!s){document.addEventListener=dA;window.addEventListener=wA;if(oR){J.fn.ready=oR;rq.forEach(function(h){try{h.call(document,J)}catch(e){console.error(e)}})}d.forEach(c);l.forEach(c);return}var k=document.createElement("script");for(var i=0;i<s.attributes.length;i++){var a=s.attributes[i];if(a.name==="type"||a.name==="data-openspeed-src"||a.name==="data-openspeed-type")continue;k.setAttribute(a.name,a.value)}var ty=s.getAttribute("data-openspeed-type");if(ty)k.type=ty;var u=s.getAttribute("data-openspeed-src");if(u){var ok=!1,t,end=function(){if(ok)return;ok=!0;clearTimeout(t);n()};k.async=!0;k.addEventListener("load",end);k.addEventListener("error",end);t=setTimeout(function(){console.warn("wp-openspeed: slow script, moving on: "+u);end()},8000);k.src=u;s.parentNode.replaceChild(k,s)}else{k.text=s.text;s.parentNode.replaceChild(k,s);n()}})()}E.forEach(function(e){addEventListener(e,g,{passive:!0})})})();</script>';
     }
 
     /**
@@ -633,24 +908,45 @@ final class OpenSpeed {
         if ($img === null) {
             return $html;
         }
-        $links = [];
-        $medias = [];
+        // Only one simple media condition has a safe complement. Overlapping sources need native selection.
+        $source = null;
         foreach ($inside as $s) {
-            if ($s['n'] !== 'source' || !isset($s['a']['media'], $s['a']['srcset']) || $s['a']['media'][0] === '') {
+            if ($s['n'] !== 'source') {
                 continue;
             }
-            $first = preg_split('#[\s,]+#', trim($s['a']['srcset'][0]))[0] ?? '';
-            if ($first === '') {
-                continue;
+            if ($source !== null || $s['i'] > $img['i'] || empty($s['a']['srcset'][3])
+                || !preg_match('/^\s*\([^(),]+\)\s*$/D', $s['a']['media'][3] ?? '')) {
+                return $html;
             }
-            $medias[] = $s['a']['media'][0];
-            $links[] = '<link rel="preload" as="image" href="' . esc_attr($first) . '" media="' . esc_attr($s['a']['media'][0]) . '" fetchpriority="high">';
+            $source = $s;
         }
-        if (($img['a']['src'][0] ?? '') !== '') {
-            $neg = count($medias) === 1 ? ' media="' . esc_attr('not all and ' . $medias[0]) . '"' : '';
-            $links[] = '<link rel="preload" as="image" href="' . esc_attr($img['a']['src'][0]) . '"' . $neg . ' fetchpriority="high">';
+        if (isset($img['a']['crossorigin']) || isset($img['a']['referrerpolicy'])) {
+            return $html;
         }
-        return $links ? substr_replace($html, implode('', $links), $hr[1], 0) : $html;
+        $links = '';
+        $media = trim($source['a']['media'][3] ?? '');
+        foreach ($source ? [$source, $img] : [$img] as $t) {
+            $set = trim($t['a']['srcset'][3] ?? '');
+            $sizes = trim($t['a']['sizes'][3] ?? '');
+            $href = trim($t['a']['src'][3] ?? '');
+            $type = $t['n'] === 'source' ? trim($t['a']['type'][3] ?? '') : '';
+            if ($t['n'] === 'source' && preg_match('/^([^\s,]+)(?:\s+1x)?$/D', $set, $match)) {
+                $href = $match[1];
+                $set = '';
+            }
+            if (($href === '' && $set === '') || preg_match('/^auto\b/i', $sizes)) {
+                return $html;
+            }
+            $links .= '<link rel="preload" as="image"'
+                . ($href !== '' ? ' href="' . esc_attr($href) . '"' : '')
+                . ($set !== '' ? ' imagesrcset="' . esc_attr($set) . '"' : '')
+                . ($set !== '' && $sizes !== '' ? ' imagesizes="' . esc_attr($sizes) . '"' : '')
+                . ($type !== '' ? ' type="' . esc_attr($type) . '"' : '')
+                . ($media !== '' ? ' media="' . esc_attr($media) . '"' : '')
+                . ' fetchpriority="high">';
+            $media = 'not all and ' . $media;
+        }
+        return substr_replace($html, $links, $hr[1], 0);
     }
 
     private static function lazy_and_lcp($html) {
@@ -668,13 +964,21 @@ final class OpenSpeed {
             return $html;
         }
         $exclusions = self::list_option('lazy_exclusions');
-        $real = array_values(array_filter($d['tags'], static fn($t) => $t['r'] && !$t['x']));
-        $has_priority = (bool) array_filter($real, static fn($t) => strtolower($t['a']['fetchpriority'][3] ?? '') === 'high');
+        $has_priority = false;
+        foreach ($d['tags'] as $t) {
+            if ($t['r'] && !$t['x'] && isset($t['a']['fetchpriority']) && strtolower($t['a']['fetchpriority'][3] ?? '') === 'high') {
+                $has_priority = true;
+                break;
+            }
+        }
         $edits = [];
         $i = 0;
         $b = 0;
-        foreach ($real as $t) {
-            $tag = substr($html, $t['i'], $t['f'] - $t['i']);
+        foreach ($d['tags'] as $t) {
+            if (!$t['r'] || $t['x']) { continue; }
+            if ($t['n'] === 'img' || $t['n'] === 'iframe') {
+                $tag = substr($html, $t['i'], $t['f'] - $t['i']);
+            }
             if ($t['n'] === 'img') {
                 // The first image gets fetchpriority="high" (unless the page already marks one); the first two are never lazy.
                 $i++;
@@ -693,7 +997,7 @@ final class OpenSpeed {
                     continue;
                 }
                 $edits[] = [$t['i'] + 7, 0, ' loading="lazy"'];
-            } elseif (($m = self::inline_background($t)) !== null) {
+            } elseif (isset($t['a']['style']) && ($m = self::inline_background($t)) !== null) {
                 // Inline backgrounds (style="background-image:url(...)"), as page builders print them. The first two stay
                 // (with measured backgrounds, the ones off the first screen go later, in the critical CSS step).
                 $b++;
@@ -704,7 +1008,10 @@ final class OpenSpeed {
             }
         }
         $end = self::body_end($d);
-        if ($b > 2 && $end !== null && array_filter($edits, static fn($e) => strpos($e[2], 'data-openspeed-bg=') !== false)) {
+        if ($b > 2 && array_filter($edits, static fn($e) => strpos($e[2], 'data-openspeed-bg=') !== false)) {
+            if ($end === null) {
+                return $html;
+            }
             $edits[] = [$end, 0, self::background_loader()];
         }
         return self::apply_edits($html, $edits);
@@ -712,11 +1019,15 @@ final class OpenSpeed {
 
     /** Inline background of a real tag (div, section, a, span, figure; style in double quotes): the match [, before, url, after] or null. */
     private static function inline_background(array $t) {
+        // Read the decoded attribute once. Leave ambiguous CSS, escapes and layered backgrounds untouched.
+        $style = $t['a']['style'][3] ?? '';
         if (!in_array($t['n'], ['div', 'section', 'a', 'span', 'figure'], true) || ($t['a']['style'][2] ?? '') !== '"'
-            || !preg_match('#^(.*?)background-image:\s*url\(\s*[\'"]?([^\'")]+)[\'"]?\s*\)\s*;?(.*)$#is', $t['a']['style'][0], $m)) {
+            || strpos($style, '\\') !== false || preg_match('/&(?:#\w+|[a-z]\w*);/i', $style)
+            || !preg_match('#^((?:.*?;)?\s*)background-image\s*:\s*url\(\s*([\'"]?)([^\'"()\x00-\x1f]+?)\2\s*\)\s*(?:;|$)(.*)$#isD', $style, $m)
+            || ($m[2] === '' && preg_match('/\s/', $m[3]))) {
             return null;
         }
-        return $m;
+        return [$m[0], $m[1], $m[3], $m[4]];
     }
 
     /** Can the background wait? Lazy load exclusions, already deferred, another url() in the style, !important. */
@@ -735,7 +1046,7 @@ final class OpenSpeed {
             if ($start > $t['i'] && strpos("\t\n\f\r ", $html[$start - 1]) !== false) {
                 $start--;
             }
-            return [$start, $stop - $start, ' data-openspeed-bg="' . esc_attr($m[2]) . '"' . ($rest !== '' ? ' style="' . $rest . '"' : '')];
+            return [$start, $stop - $start, ' data-openspeed-bg="' . esc_attr($m[2]) . '"' . ($rest !== '' ? ' style="' . esc_attr($rest) . '"' : '')];
         }
         return null;
     }
@@ -751,7 +1062,7 @@ final class OpenSpeed {
 
     /** Address of a background as the generator writes it (decoded path + query), or null (other site, relative, ".."). */
     private static function background_address($u) {
-        $p = wp_parse_url(trim(html_entity_decode((string) $u, ENT_QUOTES | ENT_HTML5)));
+        $p = wp_parse_url(trim((string) $u));
         // "/./" goes away as in the browser; the query stays raw, as the generator records it.
         if (is_array($p) && isset($p['path'])) {
             $p['path'] = preg_replace('#(?<=/)\.(?:/|$)#', '', $p['path']);
@@ -996,6 +1307,7 @@ final class OpenSpeed {
         $st = @stat($orig); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
         if ($st && ($st['size'] . ':' . $st['mtime'] . ':' . $st['ctime']) === ($v['source'] ?? '')
             && $file !== '' && strpos($file, '..') === false && @is_file(self::data_dir() . '/public/' . $file) // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            && ($v['after'] ?? 0) > 0 && @filesize(self::data_dir() . '/public/' . $file) === $v['after']
             && strlen((string) ($v['fh'] ?? '')) === 32) {
             $h = @hash_file('sha256', $orig); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
             $ok = is_string($h) && hash_equals((string) $v['fh'], substr($h, 0, 32));
@@ -1327,6 +1639,34 @@ final class OpenSpeed {
         return self::data_dir() . '/critical/pages/' . substr(hash('sha256', $path), 0, 32) . '.json';
     }
 
+    /** Fingerprint the code that runs after interaction. Unverifiable dependencies require the full CSS. */
+    private static function used_scripts($html) {
+        $hashes = [];
+        $external = [];
+        $urls = [];
+        foreach (self::read_html($html)['tags'] as $t) {
+            if ($t['n'] !== 'script' || $t['x'] || !$t['r'] || strtolower(trim($t['a']['type'][3] ?? '')) !== 'text/openspeed-delayed') {
+                continue;
+            }
+            if (!isset($t['c']) || strtolower(trim($t['a']['data-openspeed-type'][3] ?? '')) === 'module') {
+                return null;
+            }
+            $src = (string) ($t['a']['data-openspeed-src'][3] ?? '');
+            if ($src === '') {
+                $hashes[] = hash('sha256', substr($html, $t['c'][0], $t['c'][1] - $t['c'][0]));
+            } else {
+                $h = self::file_hash($src, 'js');
+                if (strlen($h) !== 64) {
+                    return null;
+                }
+                $hashes[] = $h;
+                $external[] = $h;
+                $urls[] = $src;
+            }
+        }
+        return [$hashes, $urls, $external];
+    }
+
     private static function critical($html, array $o) {
         // Root of the domain only, like the minified copies: the generator maps pages from the domain root.
         $path = self::site_base() === '' ? self::current_path() : null;
@@ -1345,16 +1685,27 @@ final class OpenSpeed {
         $state = $origins_only && empty($o['preconnect']) ? 'off' : (self::excluded($path, self::list_option('critical_exclusions')) ? 'excluded'
             : ($bad !== null ? 'unverifiable' : 'on'));
         $sig = self::critical_signature($sheets, $files, $html);
+        $measure_backgrounds = $state === 'on' && !empty($o['measured_backgrounds']) && !empty($o['lazyload']);
+        $used = $state === 'on' && $sheets && !empty($o['used_css']) && !empty($o['critical_css']) ? self::used_scripts($html) : null;
+        $base_signature = $sig;
+        if ($used !== null) {
+            $keep = array_values(array_slice(array_filter(self::list_option('used_css_keep'), static fn($x) => is_string($x) && $x !== '' && strlen($x) <= 100), 0, 50));
+            $sig = substr(hash('sha256', 'used-js-v1|' . $sig . '|' . wp_json_encode([$used[0], $keep])), 0, 32);
+        }
         if (isset($_GET[self::CRITICAL_PARAM])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only
             // For the generator (and for a manual check): the page without critical CSS and the marker. It reveals
             // nothing the page does not show (sheet and script addresses and a signature).
             $mk = ['version' => self::CRITICAL_VERSION, 'state' => $state, 'path' => $path, 'signature' => $sig,
                 'sheets' => array_map(static fn($x) => ['href' => $x[2], 'media' => $x[3]], $sheets)];
-            // Used CSS: the generator measures it only when the option is on (with the critical CSS, which defers the sheets).
-            if (!empty($o['used_css']) && !empty($o['critical_css'])) {
+            if ($measure_backgrounds) {
+                $mk['measure_backgrounds'] = true;
+            }
+            if ($used !== null) {
+                $mk['base_signature'] = $base_signature;
                 $mk['used'] = true;
-                // Selector parts that always stay (plain text, at most 50 of at most 100 characters).
-                $mk['keep'] = array_values(array_slice(array_filter(self::list_option('used_css_keep'), static fn($x) => is_string($x) && $x !== '' && strlen($x) <= 100), 0, 50));
+                $mk['used_scripts'] = $used[1];
+                $mk['used_hashes'] = $used[2];
+                $mk['keep'] = $keep;
             }
             // Preconnect: the generator records the third-party origins only when the option is on.
             if (!empty($o['preconnect'])) {
@@ -1382,7 +1733,7 @@ final class OpenSpeed {
             }
             return self::apply_edits($html, $edits);
         }
-        if (($state !== 'on' || !$sheets) && (empty($o['preconnect']) || !in_array($state, ['on', 'unverifiable'], true))) {
+        if (!$measure_backgrounds && ($state !== 'on' || !$sheets) && (empty($o['preconnect']) || !in_array($state, ['on', 'unverifiable'], true))) {
             return $html;
         }
         $file = self::critical_file($path);
@@ -1395,7 +1746,9 @@ final class OpenSpeed {
             }
             return $html;
         }
-        if (!hash_equals($sig, (string) ($j['signature'] ?? ''))) {
+        // Disabling used CSS can reuse the critical rules while serving the full deferred sheet.
+        $recorded = empty($o['used_css']) && isset($j['base_signature']) ? $j['base_signature'] : ($j['signature'] ?? '');
+        if (!is_string($recorded) || !hash_equals($sig, $recorded)) {
             // The page changed since the generation: served without critical CSS, and a request is ALWAYS recorded
             // (no edit is lost). The preload job turns the requests into a full refresh, which rebuilds only the pages
             // that changed, at most once every CRITICAL_INTERVAL (a page that changes on every load never becomes a loop).
@@ -1403,8 +1756,16 @@ final class OpenSpeed {
             return $html;
         }
         if (!empty($j['origins_only']) || $state !== 'on' || !$sheets) {
+            if ($measure_backgrounds && !$sheets && !empty($j['origins_only'])
+                && ($j['assets_version'] ?? null) === 1 && is_array($j['backgrounds'] ?? null)) {
+                $html = self::measured_backgrounds($html, $j['backgrounds']);
+            }
             return !empty($o['preconnect']) && is_array($j['origins'] ?? null)
                 ? self::preconnect($html, $j['origins']) : $html;
+        }
+        if ($used !== null && (($j['assets_version'] ?? null) !== 1 || ($j['used_version'] ?? null) !== 2 || !is_array($j['used'] ?? null))) {
+            self::request_critical_refresh($path);
+            return $html;
         }
         if (count($j['sheets']) !== count($sheets)) {
             self::request_critical_refresh($path);
@@ -1434,7 +1795,7 @@ final class OpenSpeed {
             $async = preg_replace('#\s*/?>$#', ' media="print" onload="this.onload=null;this.media=\'' . esc_attr($media) . '\'" data-openspeed-critical-sheet>', $async, 1);
             // Used CSS: the deferred sheet becomes the version with only the rules the page uses (the <noscript> keeps the
             // full one). Only a file the generator wrote and that exists (name = hash of the content).
-            if (!empty($o['used_css']) && ($j['used_version'] ?? null) === 2) {
+            if ($used !== null) {
                 $async = self::used_sheet($async, $j['used'][$i] ?? null);
             }
             $new = ($css !== '' ? '<style id="' . esc_attr($id) . '" data-openspeed-critical>' . $css . '</style>' : '') . $async . '<noscript>' . $tag . '</noscript>';
@@ -1442,7 +1803,7 @@ final class OpenSpeed {
         }
         // Measured backgrounds: after the sheets (an inline background before a sheet, in the <head> of malformed HTML,
         // would shift the offsets the loop above uses); it reads the HTML again.
-        if (!empty($o['measured_backgrounds']) && !empty($o['lazyload']) && is_array($j['backgrounds'] ?? null)) {
+        if ($measure_backgrounds && is_array($j['backgrounds'] ?? null)) {
             $html = self::measured_backgrounds($html, $j['backgrounds']);
         }
         // Font preload: last (it changes the offsets at the start of the <head>).
@@ -1780,28 +2141,7 @@ JS;
         if (!$type || !$type->public) {
             return;
         }
-        if (OpenSpeed_Cloudflare::active()) {
-            OpenSpeed_Cloudflare::post_changed($post, $before);
-            return;
-        }
-        $urls = [get_permalink($id), home_url('/')];
-        if ($post->post_type === 'post') {
-            $posts_page = (int) get_option('page_for_posts');
-            if ($posts_page) {
-                $urls[] = get_permalink($posts_page);
-            }
-            foreach ((array) wp_get_post_terms($id, ['category', 'post_tag'], ['fields' => 'ids']) as $t) {
-                $l = get_term_link((int) $t);
-                if (!is_wp_error($l)) {
-                    $urls[] = $l;
-                }
-            }
-        }
-        // Sitemaps change on publish: core, and the index used by Yoast SEO and Rank Math.
-        $urls[] = home_url('/wp-sitemap.xml');
-        $urls[] = home_url('/sitemap_index.xml');
-        $urls[] = home_url('/' . $post->post_type . '-sitemap.xml');
-        self::refresh_urls((array) apply_filters('openspeed_refresh_urls', $urls, $post));
+        OpenSpeed_Cloudflare::post_changed($post, $before);
     }
 
     /**
@@ -1809,8 +2149,8 @@ JS;
      * never reaches PHP from outside: the nginx config clears the header before fastcgi.
      */
     public static function refresh_urls(array $urls) {
-        if (OpenSpeed_Cloudflare::active() && OpenSpeed_Cloudflare::enqueue($urls)) {
-            return count($urls);
+        if (OpenSpeed_Cloudflare::active()) {
+            return OpenSpeed_Cloudflare::enqueue($urls) ? count($urls) : 0;
         }
         $secret = self::refresh_secret();
         if ($secret === '') {
@@ -1827,25 +2167,31 @@ JS;
                 continue;
             }
             $path = ($p['path'] ?? '/') . (isset($p['query']) ? '?' . $p['query'] : '');
-            wp_remote_get(self::refresh_base() . $path, [
+            $response = wp_remote_get(self::refresh_base() . $path, [
                 'blocking' => false, 'timeout' => 1, 'redirection' => 0, 'sslverify' => false,
                 'headers' => ['Host' => $host_header, 'X-Forwarded-Proto' => $proto, 'X-OpenSpeed-Refresh' => $secret, 'User-Agent' => 'openspeed-refresh'],
             ]);
-            $n++;
+            if (!is_wp_error($response)) { $n++; }
         }
         return $n;
     }
 
     /** Full refresh: PHP only drops a request file; the preload job on the server (server/bin) renews every URL. */
+    private static $elementor_queued = false;
+
+    public static function elementor_queued() {
+        return self::$elementor_queued;
+    }
+
     public static function request_full_refresh($reason = '') {
-        if (OpenSpeed_Cloudflare::active()) {
-            OpenSpeed_Cloudflare::enqueue();
-        }
+        $edge = !OpenSpeed_Cloudflare::active() || OpenSpeed_Cloudflare::enqueue();
         $dir = self::queue_dir();
         if ($dir === '') {
             return false;
         }
-        return false !== @file_put_contents($dir . '/renew-all', gmdate('c') . ' ' . substr(sanitize_text_field((string) $reason), 0, 80) . "\n", FILE_APPEND | LOCK_EX); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
+        $line = gmdate('c') . ' ' . substr(sanitize_text_field((string) $reason), 0, 80) . "\n";
+        $written = @file_put_contents($dir . '/renew-all', $line, FILE_APPEND | LOCK_EX); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
+        return $written === strlen($line) && $edge;
     }
 
     /**
@@ -1876,9 +2222,13 @@ JS;
         }
         if (!file_exists($dir . '/ping.txt')) {
             // index.php and .htaccess keep the folder closed on Apache; ping.txt lets the panel check that nginx denies it.
-            @file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
-            @file_put_contents($dir . '/.htaccess', "Require all denied\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
-            @file_put_contents($dir . '/ping.txt', "wp-openspeed\n"); // phpcs:ignore WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged
+            foreach (['index.php' => "<?php\n// Silence is golden.\n", '.htaccess' => "Require all denied\n", 'ping.txt' => "wp-openspeed\n"] as $name => $data) {
+                $file = @fopen($dir . '/' . $name, 'xb');
+                if ($file) {
+                    fwrite($file, $data);
+                    fclose($file);
+                }
+            }
         }
         return $dir;
     }

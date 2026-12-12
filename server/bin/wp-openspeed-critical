@@ -4,7 +4,7 @@
 #   wp-openspeed-critical build [<server/critical folder>]   (root) image wp-openspeed-critical:<hash of the folder>
 #   wp-openspeed-critical prepare                             (root) DATA_DIR/critical, owned by CRITICAL_UID
 #   wp-openspeed-critical generate [--force] [--page=/x/ ...] writes the critical CSS (the preload job calls it)
-#   wp-openspeed-critical ready                               exit 0 when built and prepared
+#   wp-openspeed-critical ready                               exit 0 ready, 1 unconfigured, 2 needs repair
 #
 # The generator container: its own uid (CRITICAL_UID, never the web server's nor the minifier's), no capabilities,
 # no-new-privileges, read-only root filesystem, memory, CPU and processes limited. It asks nginx for the pages (with
@@ -21,6 +21,9 @@
 #   CRITICAL_NETWORK  Docker network for the generator (overrides the two above), e.g. a compose network
 #   CRITICAL_ORIGIN   nginx address on CRITICAL_NETWORK (default: ORIGIN)
 #   CRITICAL_UID      64991     CRITICAL_TIMEOUT  2400 (seconds)     LIB_DIR  /usr/local/lib/wp-openspeed
+#   CRITICAL_SOURCE   optional trusted server/critical folder for rebuilding a missing, previously approved image
+#   CRITICAL_COOLIFY  set to 1 to label the image for Coolify cleanup policies (default 0)
+#   CRITICAL_BATCH_SIZE  optional pages per invocation (exit 4 means another batch is due)
 #   CHROMIUM_VERSION  build only: Debian chromium-headless-shell version, when the pinned one is gone from Debian
 set -euo pipefail
 CONF="${OPENSPEED_CONF:-/etc/wp-openspeed/preload.conf}"
@@ -34,11 +37,55 @@ CRITICAL_UID="${CRITICAL_UID:-64991}"; CRITICAL_TIMEOUT="${CRITICAL_TIMEOUT:-240
 MIN_UID="${MIN_UID:-64990}"
 LIB_DIR="${LIB_DIR:-/usr/local/lib/wp-openspeed}"
 IMAGE_FILE="$LIB_DIR/critical-image"
+FAILURES="$LIB_DIR/critical-failures"
+REBUILD="$LIB_DIR/critical-last-rebuild"
+CRITICAL_COOLIFY="${CRITICAL_COOLIFY:-0}"
 
-log() { if command -v logger >/dev/null; then logger -t wp-openspeed-critical "$*"; fi; echo "wp-openspeed-critical: $*" >&2; }
+log() { if command -v logger >/dev/null; then logger -t wp-openspeed-critical "$*" || true; fi; echo "wp-openspeed-critical: $*" >&2; }
 die() { log "$*"; exit 1; }
 mount_of() {   # source of the mount of <destination> in the WordPress container: "volume <name>" or "bind <path>"
   docker inspect -f '{{range .Mounts}}{{if eq .Destination "'"$1"'"}}{{.Type}} {{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' "$WP_CONTAINER"
+}
+
+image_tag() {
+  local dir=$1
+  local digest
+  digest=$({
+    cat "$dir/Dockerfile" "$dir/package.json" "$dir/package-lock.json" "$dir/wp-openspeed-critical.mjs"
+    printf '%s' "${CHROMIUM_VERSION:-}"
+    if [[ $CRITICAL_COOLIFY == 1 ]]; then printf '\0coolify.managed=true'; fi
+  } | sha256sum | cut -c1-12)
+  printf 'wp-openspeed-critical:%s\n' "$digest"
+}
+
+# 'prepare' creates a private writer and grants read/traverse to the web server.
+prepared() {
+  local d
+  [[ "$CRITICAL_UID" =~ ^[1-9][0-9]*$ && "$CRITICAL_UID" != 33 && "$CRITICAL_UID" != "$MIN_UID" ]] || return 1
+  [[ -d $DATA_DIR && ! -L $DATA_DIR && $(stat -c '%u:%a' "$DATA_DIR") == 0:755 ]] || return 1
+  for d in "$DATA_DIR/critical" "$DATA_DIR/critical/pages" "$DATA_DIR/critical/used"; do
+    [[ ! -L $d ]] || return 1
+    if [[ $d == "$DATA_DIR/critical" || -e $d ]]; then
+      [[ -d $d && $(stat -c '%u:%a' "$d") == "$CRITICAL_UID:755" ]] || return 1
+    fi
+  done
+}
+# Count one failure per invocation. An unfinished batch is normal. Alert once, then once on recovery.
+result() {
+  local rc=$? count=0 tmp
+  if [[ -f $FAILURES ]]; then read -r count < "$FAILURES" || count=0; fi
+  [[ $count =~ ^[0-9]{1,7}$ ]] || count=0
+  if (( rc == 4 )); then return 0; fi
+  if (( rc == 0 )); then
+    if (( count >= 3 )); then log "recovered after $count consecutive failures"; fi
+    # The hourly limit also applies after a successful rebuild.
+    rm -f "$FAILURES" || true
+  elif [[ -d $LIB_DIR && -w $LIB_DIR ]]; then
+    count=$((count + 1))
+    tmp=$(mktemp "$LIB_DIR/.critical-failures.XXXXXX") || return 0
+    printf '%s\n' "$count" > "$tmp" && mv -f "$tmp" "$FAILURES"
+    if (( count == 3 )); then log "ALERT: generation failed three times; check the image, permissions and generator logs"; fi
+  fi
 }
 
 case "${1:-}" in
@@ -47,9 +94,11 @@ case "${1:-}" in
     [[ $(id -u) == 0 ]] || die "build needs root"
     for f in Dockerfile package.json package-lock.json wp-openspeed-critical.mjs; do [[ -f $dir/$f ]] || die "missing $dir/$f"; done
     grep -qE '^FROM [^ ]+@sha256:[0-9a-f]{64}$' "$dir/Dockerfile" || die "Dockerfile base image is not pinned by digest"
-    # Tag = hash of the content (and of the Chromium version asked for): same folder, same image.
-    tag="wp-openspeed-critical:$({ cat "$dir/Dockerfile" "$dir/package.json" "$dir/package-lock.json" "$dir/wp-openspeed-critical.mjs"; printf '%s' "${CHROMIUM_VERSION:-}"; } | sha256sum | cut -c1-12)"
+    [[ $CRITICAL_COOLIFY == 0 || $CRITICAL_COOLIFY == 1 ]] || die "CRITICAL_COOLIFY must be 0 or 1"
+    # The source, Chromium override and optional image label identify the approved build.
+    tag=$(image_tag "$dir")
     args=(); [[ -n ${CHROMIUM_VERSION:-} ]] && args=(--build-arg "CHROMIUM_VERSION=$CHROMIUM_VERSION")
+    if [[ $CRITICAL_COOLIFY == 1 ]]; then args+=(--label coolify.managed=true); fi
     docker build -q "${args[@]}" -t "$tag" "$dir" >/dev/null || die "image build FAILED"
     install -d -m 755 -o 0 -g 0 "$LIB_DIR"
     t=$(mktemp "$LIB_DIR/.critical-image.XXXXXX"); printf '%s\n' "$tag" > "$t"; chmod 644 "$t"; mv -f "$t" "$IMAGE_FILE"
@@ -60,21 +109,43 @@ case "${1:-}" in
     # The generator's uid must not belong to an account of this server, nor be the minifier's or the web server's.
     if getent passwd "$CRITICAL_UID" >/dev/null; then die "CRITICAL_UID $CRITICAL_UID belongs to an account of this server: choose another"; fi
     [[ $CRITICAL_UID != 0 && $CRITICAL_UID != 33 && $CRITICAL_UID != "$MIN_UID" ]] || die "CRITICAL_UID $CRITICAL_UID refused"
-    for d in "$DATA_DIR" "$DATA_DIR/critical"; do [[ -L $d ]] && die "$d is a symlink"; done
+    for d in "$DATA_DIR" "$DATA_DIR/critical" "$DATA_DIR/critical/pages" "$DATA_DIR/critical/used"; do
+      [[ -L $d ]] && die "$d is a symlink"
+    done
     install -d -m 755 -o 0 -g 0 "$DATA_DIR"
     install -d -m 755 "$DATA_DIR/critical"
     chown -R -h "$CRITICAL_UID:$CRITICAL_UID" "$DATA_DIR/critical"; chmod 755 "$DATA_DIR/critical"
+    for d in "$DATA_DIR/critical/pages" "$DATA_DIR/critical/used"; do
+      if [[ -d $d ]]; then chmod 755 "$d"; fi
+    done
     log "$DATA_DIR/critical prepared (uid $CRITICAL_UID, 755)"
     ;;
   ready)
-    [[ -s $IMAGE_FILE && -d $DATA_DIR/critical ]] && command -v docker >/dev/null
+    [[ -e $IMAGE_FILE ]] || exit 1
+    [[ -s $IMAGE_FILE ]] && prepared && command -v docker >/dev/null || exit 2
+    IMG=$(head -n 1 "$IMAGE_FILE") || exit 2
+    [[ $IMG =~ ^wp-openspeed-critical:[0-9a-f]{12}$ ]] && docker image inspect "$IMG" >/dev/null 2>&1 || exit 2
     ;;
   generate)
     shift
+    trap result EXIT
     : "${SITE_URL:?set SITE_URL in $CONF}"
     [[ -s $IMAGE_FILE ]] || die "generator image not built (run: wp-openspeed-critical build)"
     IMG=$(head -n 1 "$IMAGE_FILE")
     [[ $IMG =~ ^wp-openspeed-critical:[0-9a-f]{12}$ ]] || die "invalid image in $IMAGE_FILE"
+    prepared || die "critical output directory is not prepared for uid $CRITICAL_UID"
+    # Never pull the generator. Permit only a matching source tree and one rebuild per hour.
+    if ! docker image inspect "$IMG" >/dev/null 2>&1; then
+      [[ -n ${CRITICAL_SOURCE:-} && -d $CRITICAL_SOURCE ]] || die "image $IMG missing; set CRITICAL_SOURCE or run build"
+      [[ $(image_tag "$CRITICAL_SOURCE") == "$IMG" ]] || die "source does not match the approved image $IMG"
+      if [[ -f $REBUILD ]] && (( $(date +%s) - $(stat -c '%Y' "$REBUILD") < 3600 )); then
+        die "image $IMG missing; automatic rebuild cooling down"
+      fi
+      touch "$REBUILD"
+      log "image $IMG missing; rebuilding from the approved source"
+      bash "$0" build "$CRITICAL_SOURCE" || die "automatic rebuild FAILED"
+      docker image inspect "$IMG" >/dev/null 2>&1 || die "rebuilt image $IMG not found"
+    fi
     if [[ -n ${CRITICAL_DATA_MOUNT:-} ]]; then
       DATA=$CRITICAL_DATA_MOUNT   # tests: DATA_DIR as the Docker daemon sees it
     elif [[ -n $WP_CONTAINER ]]; then
@@ -91,6 +162,7 @@ case "${1:-}" in
     set +e
     out=$(timeout --kill-after=20 "$CRITICAL_TIMEOUT" docker run --rm --pull never --name "$name" --network "$NET" \
       --user "$CRITICAL_UID:$CRITICAL_UID" --cap-drop ALL --security-opt no-new-privileges --read-only \
+      -e "CRITICAL_TIMEOUT=$CRITICAL_TIMEOUT" -e "CRITICAL_GENERATION=$IMG" -e "CRITICAL_BATCH_SIZE=${CRITICAL_BATCH_SIZE:-0}" \
       --tmpfs /tmp:size=512m --shm-size 256m --memory 1200m --memory-swap 1200m --pids-limit 512 --cpus 1 \
       --mount "$DATA" --entrypoint flock "$IMG" -F /data/critical node /opt/wp-openspeed-critical/wp-openspeed-critical.mjs --origin="$FROM" --site="$SITE_URL" --out=/data/critical "$@" 2>&1)
     rc=$?

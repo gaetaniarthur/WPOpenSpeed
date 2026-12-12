@@ -11,7 +11,7 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 export T=$dir PATH="$dir:$PATH"
 export DATA_DIR="$dir/data" LOCK_FILE="$dir/lock" SECRET_FILE="$dir/secret" QUEUE_DIR="$dir/queue"
 export SITE_URL=http://lab.invalid ORIGIN=http://nginx.invalid OPENSPEED_CONF=/nonexistent WEB_USER=33:33
-export MINIFY_BIN="$dir/minify" DELAY=0
+export CRITICAL_BIN="$dir/critical" MINIFY_BIN="$dir/minify" DELAY=0
 printf 'test-secret\n' > "$dir/secret"; mkdir -p "$dir/queue"; touch "$dir/generations" "$dir/preloads"
 cat > "$dir/date" <<'SH'
 #!/bin/sh
@@ -35,9 +35,18 @@ while [ "$#" -gt 1 ]; do
 done
 case "$1" in */sitemap_index.xml|*/wp-sitemap.xml) code=$(cat "$T/sitemap");; *) code=$(cat "$T/page")
   # Interrupted before the first page request.
-  if [ -f "$T/kill" ]; then pkill -9 -f wp-openspeed-preload; exit 137; fi
+  if [ -f "$T/kill" ]; then kill -9 "$TEST_PRELOAD_PID"; exit 137; fi
   echo preload >> "$T/preloads";; esac
-: > "$out"
+if [ -f "$T/index.xml" ]; then
+  case "$1" in
+    */sitemap_index.xml|*/wp-sitemap.xml) cat "$T/index.xml" > "$out";;
+    */child.xml) cat "$T/child.xml" > "$out";;
+    *) : > "$out";;
+  esac
+  if [ -n "$hdr" ]; then echo "$1" >> "$T/seen"; fi
+else
+  : > "$out"
+fi
 if [ -n "$hdr" ]; then
   printf 'Content-Type: %s\r\n' "$(cat "$T/type" 2>/dev/null || echo 'text/html; charset=UTF-8')" > "$hdr"
   if [ -f "$T/cache" ]; then printf 'X-OpenSpeed-Cache: %s\r\n' "$(cat "$T/cache")" >> "$hdr"; fi
@@ -50,7 +59,14 @@ case "$1" in ready) exit 0;; generate) echo gen >> "$T/generations";; esac
 SH
 printf '#!/bin/sh\nexit 0\n' > "$dir/sleep"; cp "$dir/sleep" "$dir/logger"
 chmod 755 "$dir"/{curl,date,setpriv,minify,logger,sleep}
-run() { echo "$1" > "$dir/now"; bash "$preload" "$2"; }
+run() {
+  local rc=0
+  echo "$1" > "$dir/now"
+  (export TEST_PRELOAD_PID="$BASHPID"; exec bash "$preload" "$2") || rc=$?
+  # A killed job's worker may still hold the inherited lock when the simulated next tick starts.
+  if (( rc == 137 )); then flock -w 5 "$LOCK_FILE" true || exit 1; fi
+  return "$rc"
+}
 must_fail() { if run "$@"; then echo "expected a failed refresh at $1" >&2; exit 1; fi; }
 # Preload runs: one per attempt that reached the page list (the fake sitemap is empty, so only "/").
 counts() { [[ $(wc -l < "$dir/preloads") -eq $1 && $(wc -l < "$dir/generations") -eq $2 ]] || { echo "counts: $(wc -l < "$dir/preloads") preloads, $(wc -l < "$dir/generations") generations (expected $1 $2)" >&2; exit 1; }; }
@@ -146,4 +162,50 @@ p=$(wc -l < "$dir/preloads")
 for t in 600 3600 7200; do run $((u + t)) if-requested; done
 check '[[ $(wc -l < "$dir/preloads") -eq $p ]]' "no loop: nothing until a new request or the scheduled refresh"
 rm -f "$dir/kill"
+
+echo 200 > "$dir/page"
+echo 200 > "$dir/sitemap"
+echo '<html><body>Not a sitemap</body></html>' > "$dir/index.xml"
+must_fail 300000 all
+[[ -s $pending ]]
+echo '<?xml version="1.0"?><?xml-stylesheet type="text/xsl" href="/map.xsl"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>http://lab.invalid/child.xml</loc></sitemap></sitemapindex>' > "$dir/index.xml"
+for body in '<urlset><url><loc>/a/</loc></url>' '<urlset><url></url></urlset>' '<urlset><url><loc>/a/</loc></url></urlset' '<html/>' '<urlset><url><loc>https://other.invalid/a/</loc></url></urlset>'; do
+  echo "$body" > "$dir/child.xml"
+  must_fail 301000 all
+  [[ -s $pending ]]
+done
+echo '<urlset />' > "$dir/child.xml"
+run 302000 all
+[[ ! -e $pending ]]
+echo '<urlset><url><loc><![CDATA[http://lab.invalid/a/]]></loc><image:image><image:loc>https://cdn.invalid/image.png</image:loc></image:image></url><url><loc>/b/</loc></url><url><loc>/c/</loc></url></urlset>' > "$dir/child.xml"
+: > "$dir/seen"
+export MAX_URLS=3
+run 303000 all
+check '[[ -s $pending && -s $DATA_DIR/status/preload-cursor ]] && grep -q "\"state\":\"partial\".*\"sitemaps\":2,\"remaining\":2" "$status"' "partial inventory is resumable"
+touch "$dir/click"
+run 303060 if-requested
+check '[[ ! -e $pending && -e $dir/click ]] && grep -q "\"refreshed\":5" "$status" && [[ $(wc -l < "$dir/seen") -eq 5 ]]' "second batch finishes, preserving a new request"
+for p in a b c; do grep -q "/$p/$" "$dir/seen"; done
+run 303120 if-requested
+: > "$dir/seen"
+echo '<urlset><url><loc>/new/</loc></url></urlset>' > "$dir/child.xml"
+run 303180 if-requested
+check '[[ ! -e $pending ]] && grep -q "/new/$" "$dir/seen" && ! grep -q "/b/$" "$dir/seen"' "inventory change restarts without obsolete pages"
+echo 404 > "$dir/sitemap"
+rm -f "$dir/index.xml"
+cat > "$dir/critical" <<'SH'
+#!/bin/sh
+case "$1" in ready) exit 2;; generate) exit "$(cat "$T/result")";; esac
+SH
+chmod 755 "$dir/critical"
+export CRITICAL_BIN="$dir/critical"
+echo 4 > "$dir/result"
+run 304000 all
+check 'grep -q "\"critical\":\"partial\"" "$status" && [[ -s $DATA_DIR/status/critical-batch ]]' "managed but not ready, resumed as a batch"
+echo 0 > "$dir/result"
+run 304060 if-requested
+check '[[ ! -e $DATA_DIR/status/critical-pending && -s $pending ]]' "last batch requests a refresh on the next tick"
+echo 4 > "$dir/result"
+run 304120 if-requested
+check '[[ ! -e $pending && ! -e $DATA_DIR/status/critical-pending ]]' "recovery warms the cache without starting another generation"
 echo "preload-retries: all checks passed"

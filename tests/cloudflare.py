@@ -1,5 +1,5 @@
 """Cloudflare option and purge integration through the local Docker lab. No real API calls.
-Run after up.sh / subir.sh. Do not run against a shared WordPress database.
+Run after up.sh in a disposable WordPress lab.
 """
 import hashlib
 import html
@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +16,6 @@ import time
 import urllib.parse
 
 LAB = Path(__file__).resolve().parent
-ROOT = LAB.parents[0]
 PROJECT = 'openspeed-lab'
 PORT = 8090
 SITE = 'http://localhost:' + str(PORT)
@@ -70,6 +68,7 @@ add_action('init', static function () {
 }, 5);
 add_action('template_redirect', static function () {
     $slug = get_post_field('post_name');
+    if ($slug === 'edge-article') { header('X-Fixture-Render: ' . wp_generate_uuid4()); }
     if ($slug === 'edge-private') { define('DONOTCACHEPAGE', true); }
     if ($slug === 'edge-cookie') { setcookie('fixture_session', 'fixture'); }
     if ($slug === 'edge-vary') { header('Vary: Accept-Language'); }
@@ -233,21 +232,9 @@ def cookies(user_id=None):
         echo wp_json_encode(["Cookie"=>implode("; ",$c)]);'''))
 
 
-def generate(temp, *paths):
-    if PREFIX == 'openspeed':
-        php('bash', '/opt/repo/server/bin/wp-openspeed-critical', 'generate', '--force',
-            *('--page=' + p for p in paths), service='tools', user='root')
-    else:
-        bash = shutil.which('bash')
-        if os.name == 'nt':
-            bash = str(Path(os.environ['ProgramFiles']) / 'Git/bin/bash.exe')
-        env = dict(os.environ, CSGS_SITE=SITE, CSGS_WP_CONTAINER=PROJECT + '-wordpress-1',
-                   CSGS_NGINX_CONTAINER=PROJECT + '-nginx-1', CSGS_CRITICO_LIB=temp.as_posix())
-        wrapper = (ROOT / 'host/usr/local/sbin/csgs-critico').as_posix()
-        if not (temp / 'imagem').exists():
-            run([bash, wrapper, 'construir', (ROOT / 'wordpress/critico').as_posix()], env=env)
-            run([bash, wrapper, 'preparar'], env=env)
-        run([bash, wrapper, 'gerar', '--forcar', *('--pagina=' + p for p in paths)], env=env)
+def generate(*paths):
+    php('bash', '/opt/repo/server/bin/wp-openspeed-critical', 'generate', '--force',
+        *('--page=' + p for p in paths), service='tools', user='root')
 
 
 def critical_json(path):
@@ -271,7 +258,7 @@ def setup(temp):
     shell('mkdir -p "$1" "$2"; chown 33:33 "$1" "$2"; chmod 700 "$1"', FIX, THEME, user='root')
     copy(index, THEME + '/index.php')
     copy(style, THEME + '/style.css')
-    for service in (['wordpress', 'cli'] if PREFIX == 'openspeed' else ['wordpress']):
+    for service in ('wordpress', 'cli'):
         php('sh', '-c', 'mkdir -p "$1"; chown 33:33 "$1"; chmod 700 "$1"', 'sh', FIX, service=service, user='root')
         copy(bearer, FIX + '/bearer', service)
         php('sh', '-c', 'chown 33:33 "$1/bearer"; chmod 600 "$1/bearer"', 'sh', FIX, service=service, user='root')
@@ -284,7 +271,29 @@ def setup(temp):
     return token
 
 
-def test(temp, ids):
+def check_head_cache(article):
+    cold = [req(article, method='HEAD') for _ in range(2)]
+    check(all(r[0] == 200 and r[1].get(CACHE) == 'MISS' and not r[2] for r in cold),
+          'two cold HEAD requests leave the GET key empty')
+    first, second = req(article), req(article)
+    check(edge(first) and edge(second) and first[1].get(CACHE) == 'MISS' and second[1].get(CACHE) == 'HIT'
+          and b'anonymous' in first[2] and second[2] == first[2],
+          'GET after cold HEAD stores the full HTML and the PHP TTL')
+    head = req(article, method='HEAD')
+    render = second[1].get('x-fixture-render')
+    check(edge(head) and not head[2] and head[1].get(CACHE) == 'HIT'
+          and render and head[1].get('x-fixture-render') == render,
+          'warm HEAD uses the GET response headers without a body')
+    for method in ('GET', 'HEAD'):
+        for label, path, headers in [('cookie', article, {'Cookie': 'comment_author_case=fixture'}),
+                                     ('query', article + '?sample=1', {})]:
+            response = req(path, method=method, headers=headers)
+            check(response[0] == 200 and response[1].get(CACHE) == 'BYPASS',
+                  f'{method} bypasses the shared key for a {label}')
+    return second
+
+
+def test(ids):
     post, nonce_id, asset_id, private_id, cart_id, cookie_id, vary_id, csp_id, g1, g2, g3 = ids
     article = '/edge-article/'
     options()
@@ -292,12 +301,13 @@ def test(temp, ids):
     off = req(article)
     check(off[0] == 200 and 'cloudflare-cdn-cache-control' not in off[1] and not calls(),
           'off: no new header and no API traffic')
+    for method in ('GET', 'HEAD'):
+        session = req(article, method=method, headers={'Cookie': 'wp_woocommerce_session_case=fixture'})
+        check(session[0] == 200 and session[1].get(CACHE) == 'BYPASS',
+              f'off: {method} with a WooCommerce session bypasses the page cache')
 
     options(True)
-    first, second = req(article), req(article)
-    check(edge(first) and edge(second) and first[1].get(CACHE) == 'MISS' and second[1].get(CACHE) == 'HIT',
-          'anonymous nginx MISS then HIT both deliver the PHP TTL')
-    check(edge(req(article, method='HEAD')), 'anonymous HEAD delivers the PHP TTL')
+    second = check_head_cache(article)
     auth = cookies()
     logged = req(article, headers=auth)
     check(logged[0] == 200 and not edge(logged) and b'logged-in' in logged[2]
@@ -370,10 +380,17 @@ def test(temp, ids):
         refreshed = req(article)
         check(int(epoch_after) > int(epoch_before) and edge(refreshed) and b'changed-4' in refreshed[2]
               and new_calls[0].get('origin_fresh'), 'the fake API observed fresh HTML from nginx before accepting the purge')
+        updated_head = req(article, method='HEAD')
+        render = refreshed[1].get('x-fixture-render')
+        check(edge(updated_head) and updated_head[1].get(CACHE) == 'HIT' and render
+              and updated_head[1].get('x-fixture-render') == render != second[1].get('x-fixture-render'),
+              'HEAD follows the refreshed GET after an edit and epoch rotation')
         before = len(calls())
         wp('post', 'update', str(post), '--post_status=draft')
         drain()
         check(any(SITE + article in c['body'].get('files', []) for c in calls()[before:]), 'unpublish purges the old public permalink')
+        check(all(req(article, method=method)[0] == 404 for method in ('GET', 'HEAD')),
+              'the retired permalink returns 404 for GET and HEAD')
         wp('post', 'update', str(post), '--post_status=publish', '--post_name=edge-article')
         drain()
         before = len(calls())
@@ -403,7 +420,7 @@ def test(temp, ids):
     tick()
     drain()
     before = len(calls())
-    generate(temp, *generation)
+    generate(*generation)
     time.sleep(3)
     tick()
     drain()
@@ -432,12 +449,14 @@ def test(temp, ids):
           '35 URLs split at 30, with scheme and slash aliases coalesced and queries excluded')
     check(all(c['method'] == 'POST' and c['path'] == API_PATH and c['authorization'] == {'scheme': 'Bearer', 'matched': True}
               for c in calls()), 'mock verified the API method, zone route and Authorization without logging the bearer')
+    auth = cookies()
     for status, result in [(429, '429'), (500, '500'), (408, 'transport'), (403, '403')]:
         before = len(calls())
         wp('eval', CLASS + '::enqueue([home_url("/edge-one/")]);')
         shell('printf "%s" "$2" > "$1/mode"', FIX, str(status))
         # While the API connection is deliberately stalled, a real visitor completes through nginx.
         due()
+        started = int(time.time())
         worker = subprocess.Popen(['docker', 'compose', '-p', PROJECT, 'exec', '-T', '-u', '33:33',
                                    'cli', 'wp', 'eval', 'do_action(' + repr(PREFIX + '_cf_purge') + ');'],
                                   cwd=LAB, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -451,7 +470,7 @@ def test(temp, ids):
         assert worker.wait(timeout=25) == 0
         failed = queue()
         check(failed.get('status', {}).get('result') == result
-              and failed['jobs'][ZONE]['next'] >= int(time.time()) + (230 if status == 429 else 45),
+              and failed['jobs'][ZONE]['next'] >= started + (230 if status == 429 else 45),
               f'{status}: error persisted and retry backed off')
         panel = req(PANEL, headers=auth)
         check(panel[0] == 200 and f'{PREFIX}-cf-status'.encode() in panel[2]
@@ -464,6 +483,7 @@ def test(temp, ids):
         check(len(calls()) == before + 2 and queue()['status']['result'] == 'ok', f'{status}: a retry resubmits the purge')
 
     before = len(calls())
+    auth = cookies()  # Renew the 10-minute test session on slow Docker hosts.
     body = req(PANEL, headers=auth)[2].decode()
     button = re.search(r'name="action" value="' + ACTION + r'".*?name="_wpnonce" value="([^"]+)"', body, re.S)
     denied = req('/wp-admin/admin-post.php', headers=auth, method='POST', data={'action': ACTION})
@@ -508,7 +528,7 @@ def main():
             wp('theme', 'activate', 'edge-integration-test')
             test_ids = pages('edge-article', 'edge-nonce', 'edge-asset', 'edge-private', 'edge-cart',
                              'edge-cookie', 'edge-vary', 'edge-csp', 'edge-one', 'edge-two', 'edge-three')
-            test(temp, test_ids)
+            test(test_ids)
             # Scan response, WordPress options/logs, mock audit, private queue and generated critical files.
             matches = php('sh', '-c', 'grep -rIlF -f "$1/bearer" "$2" "$3" "$1/calls" /var/www/html/wp-content/debug.log 2>/dev/null || true',
                           'sh', FIX, QUEUE, DATA)
@@ -534,8 +554,7 @@ def main():
             shell('if [ -s "$1/worker" ]; then kill "$(cat "$1/worker")" 2>/dev/null || true; fi; '
                   'rm -f "$1"/bearer "$1"/mode "$1"/calls "$1"/worker "$1"/router.php "$1"/observe "$2" "$3"/index.php "$3"/style.css',
                   FIX, MU, THEME, user='root')
-            if PREFIX == 'openspeed':
-                php('rm', '-f', FIX + '/bearer', service='cli', user='root')
+            php('rm', '-f', FIX + '/bearer', service='cli', user='root')
     passed = sum(ok for ok, _ in RESULTS)
     print(f'{passed}/{len(RESULTS)} passing', flush=True)
     return int(passed != len(RESULTS))

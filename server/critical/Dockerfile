@@ -5,7 +5,7 @@ FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4b
 
 # Debian replaces old Chromium builds in its security archive: when this exact version is gone, build with
 # --build-arg CHROMIUM_VERSION=<the current one> (apt-cache policy chromium-headless-shell).
-ARG CHROMIUM_VERSION=156.0.8078.129-1~deb12u1
+ARG CHROMIUM_VERSION=156.0.8078.149-1~deb12u1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends "chromium-headless-shell=${CHROMIUM_VERSION}" fonts-liberation \
  && rm -rf /var/lib/apt/lists/*
@@ -21,3 +21,6 @@ COPY wp-openspeed-critical.mjs ./
 ENV HOME=/tmp NODE_ENV=production OPENSPEED_CHROME=/usr/lib/chromium/chromium-headless-shell
 USER 65534:65534
 ENTRYPOINT ["node", "/opt/wp-openspeed-critical/wp-openspeed-critical.mjs"]
+
+# Cleanup jobs can exclude these short-lived workers with label!=wp-openspeed.keep=1.
+LABEL wp-openspeed.keep="1"

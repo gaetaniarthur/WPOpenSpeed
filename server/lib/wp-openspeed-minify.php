@@ -107,7 +107,7 @@ foreach (SOURCES as $source) {
             $fh = substr(hash('sha256', $src), 0, 32);
             $signature = $s['size'] . ':' . $s['mtime'] . ':' . $s['ctime'];
             $prev = $before[$rel] ?? null;
-            if (!$force && $prev && ($prev['fh'] ?? '') === $fh && is_file("$pub/" . $prev['file'])) {
+            if (!$force && $prev && ($prev['fh'] ?? '') === $fh && valid_output($pub, $prev)) {
                 $new[$rel] = ['source' => $signature] + $prev;   // same content: only size/dates are updated
                 $st['kept']++;
                 continue;
@@ -177,9 +177,17 @@ function write_file(string $dest, string $content): void {
     if (!rename($tmp, $dest)) { @unlink($tmp); throw new RuntimeException("could not move $tmp"); }
 }
 
-/** A copy has the hash in its name: if it exists, it is the same content. Never overwritten. */
+function valid_output(string $pub, array $entry): bool {
+    $file = $entry['file'] ?? '';
+    if (!is_string($file) || strpos($file, '..') !== false || !preg_match('/\.([a-f0-9]{12})\.(?:css|js)$/D', $file, $match)) { return false; }
+    $path = "$pub/$file";
+    return !is_link($path) && is_file($path) && ($entry['after'] ?? 0) > 0
+        && @filesize($path) === $entry['after'] && substr((string) @hash_file('sha256', $path), 0, 12) === $match[1];
+}
+
 function write_once(string $dest, string $content): void {
-    if (is_file($dest) && !is_link($dest)) { return; }
+    if (is_file($dest) && !is_link($dest) && @filesize($dest) === strlen($content)
+        && @hash_file('sha256', $dest) === hash('sha256', $content)) { return; }
     write_file($dest, $content);
 }
 

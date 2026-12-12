@@ -2,6 +2,8 @@
 // Unit tests of the HTML reader (1.3.0) and of everything that edits the page through it: critical CSS sheets, page
 // files, signature, generator marker, script delay, lazy loading / LCP preload, inline backgrounds, font preload, missing image dimensions and measured backgrounds.
 // No WordPress needed: a few stubs below. Usage: php tests/html-reader.php   (exit 1 when a case fails)
+$emitMenu = ($argv[1] ?? '') === '--menu-fixture';
+if ($emitMenu) { ob_start(); }
 $root = sys_get_temp_dir() . '/openspeed-reader-' . getmypid();
 @mkdir("$root/t/css", 0777, true);
 @mkdir("$root/t/f", 0777, true);
@@ -26,6 +28,9 @@ function site_url($p = '') { return HOME . $p; }
 function esc_attr($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8', false); } // like WordPress: an existing &amp; is not escaped again
 function wp_unslash($v) { return $v; }
 function wp_upload_dir() { return ['basedir' => ABSPATH . 'uploads']; }
+function trailingslashit($p) { return rtrim($p, '/') . '/'; }
+function wp_mkdir_p($p) { return is_dir($p) || mkdir($p, 0777, true); }
+function sanitize_text_field($s) { return $s; }
 require __DIR__ . '/../plugin/wp-openspeed/includes/class-openspeed.php';
 
 $m = fn($name) => (new ReflectionMethod('OpenSpeed', $name))->getClosure();
@@ -135,7 +140,7 @@ $o = $lazy($c);
 $ok(strpos($o, 'var s=\'<img src="/s.jpg"><iframe src="/f"></iframe><div style="background-image:url(/b.jpg)"></div>\';var t="</body>";') !== false
     && strpos($o, '<!-- <picture><img fetchpriority="high" src="/c.jpg"></picture> -->') !== false && strpos($o, '<div title="<img src=/t.jpg>">') !== false,
     'lazy/LCP: <img>, <iframe>, background and <picture> in a string, comment or attribute intact');
-$ok(strpos($o, 'var x="</head>";</script><link rel="preload" as="image" href="/m.jpg" media="(max-width:767px)" fetchpriority="high"><link rel="preload" as="image" href="/p.jpg" media="not all and (max-width:767px)" fetchpriority="high"></head>') !== false,
+$ok(strpos($o, 'var x="</head>";</script><link rel="preload" as="image" imagesrcset="/m.jpg 1x, /m2.jpg 2x" media="(max-width:767px)" fetchpriority="high"><link rel="preload" as="image" href="/p.jpg" media="not all and (max-width:767px)" fetchpriority="high"></head>') !== false,
     'LCP: preload of the real <picture>, before the real </head>');
 $ok(strpos($o, '<img loading="lazy" decoding="async" src="/3.jpg">') !== false && strpos($o, '<img src="/2.jpg">') !== false && strpos($o, '<iframe loading="lazy" src="/v">') !== false,
     'lazy: only real <img> counted (the 3rd gets lazy), real iframe lazy');
@@ -145,6 +150,50 @@ $o = $lazy($page('', '<picture><source media="(max-width:767px)" srcset="/m.jpg?
     . '<div style="background-image:url(/1.jpg)">1</div><div style="background-image:url(/2.jpg)">2</div><div style="background-image:url(/3.jpg?w=800&amp;q=80)">3</div>'));
 $ok(strpos($o, 'href="/m.jpg?w=400&amp;q=80"') !== false && strpos($o, 'href="/p.jpg?w=800&amp;q=80"') !== false && strpos($o, 'data-openspeed-bg="/3.jpg?w=800&amp;q=80"') !== false
     && strpos($o, '&amp;amp;') === false, 'URL with &amp; (CDN, resizing): preload and deferred background not escaped twice (esc_attr as in WordPress)');
+
+$widget = '<header><div class="elementor-widget-nav-menu elementor-nav-menu--toggle elementor-nav-menu--stretch" data-widget_type="nav-menu.default">'
+    . '<nav class="elementor-nav-menu--main elementor-nav-menu--layout-horizontal"><ul><li><a href="/main/">Desktop</a></li></ul></nav>'
+    . '<div class="elementor-menu-toggle" role="button" tabindex="0" aria-expanded="false" aria-label="Menu &amp; &quot;Links&quot;"><svg><path></path></svg></div>'
+    . '<nav class="elementor-nav-menu--dropdown elementor-nav-menu__container" aria-hidden="true"><ul class="elementor-nav-menu">'
+    . '<li><a href="/a/" tabindex="-1">A</a><ul class="sub-menu"><li><a href="/b/?a=1&amp;b=2" tabindex="-1">B</a></li></ul></li></ul></nav></div></header>';
+$handlers = '<script id="pro-elements-handlers-js" src="/elementor-pro/assets/js/elements-handlers.min.js"></script>';
+$menuTest = fn($s) => $delay($page('', $s));
+$o = $menuTest($widget . $handlers);
+if ($emitMenu) { $menuFixture = $o; }
+$ok(strpos($o, '<details data-osp-menu><summary class="elementor-menu-toggle" aria-label="Menu &amp; &quot;Links&quot;">') !== false
+    && strpos($o, '</nav></details><script data-openspeed-nodelay>') !== false && strpos($o, '<style data-osp-nav>') !== false, 'Native disclosure and early control only for a delayed Elementor Pro header');
+$ok(substr_count($o, 'href="/b/?a=1&amp;b=2"') === 1 && substr_count($o, 'href="/main/"') === 1
+    && strpos($o, 'tabindex="-1"') === false && strpos($o, 'data-openspeed-src="/elementor-pro/') !== false, 'Desktop and nested links preserved once, reachable without JavaScript');
+$ok(strpos($menuTest($widget . '<script src="/other.js"></script>'), $widget) !== false
+    && strpos($menuTest($widget . str_replace('<script ', '<script data-openspeed-nodelay ', $handlers)), $widget) !== false, 'Unrelated or excluded scripts leave markup alone');
+$ok(strpos($menuTest('<template>' . $widget . '</template>' . $handlers), $widget) !== false
+    && strpos($menuTest('<!--' . $widget . '-->' . $handlers), $widget) !== false, 'Inert fragments and comments are untouched');
+foreach (['<header>' => '<section>', 'tabindex="0"' => 'data-custom="keep" tabindex="0"', 'aria-hidden="true"' => 'aria-hidden="false"', 'tabindex="-1"' => 'tabindex="1"'] as $search => $replace) {
+    $custom = str_replace($search, $replace, $widget);
+    if ($custom !== $widget) { $ok(strpos($menuTest($custom . $handlers), $custom) !== false, 'Custom widget preserved for ' . $search); }
+}
+$two = $menuTest($widget . $widget . $handlers);
+$ok(substr_count($two, '<details data-osp-menu>') === 2 && substr_count($two, '<style data-osp-nav>') === 1, 'Two independent headers share one stylesheet');
+
+$vendor = '<script src="/vendor.js" onload="done()" onerror="fail()"></script>';
+$module = $page('', $vendor . '<script type="module">init()</script>');
+$ok($delay($module) === $module, 'inline module and dependencies stay in native order');
+$o = $delay($page('', $vendor . '<script type="module" src="/app.js"></script>'));
+$ok(strpos($o, 'data-openspeed-src="/vendor.js" onload="done()" onerror="fail()"') !== false && strpos($o, 'data-openspeed-type="module"') !== false
+    && strpos($o, 'k.onload=k.onerror') === false, 'external scripts keep handlers and delay');
+$src = '<source media="(max-width:600px)" type="image/png" srcset="/1.png 480w, /2.png 960w" sizes="100vw">';
+$img = '<img src="/fallback.png" fetchpriority="high">';
+$o = $lazy($page('', '<picture>' . $src . $img . '</picture>'));
+$ok(strpos($o, 'imagesrcset="/1.png 480w, /2.png 960w" imagesizes="100vw" type="image/png"') !== false && strpos($o, 'href="/1.png"') === false,
+    'responsive preload carries sizes and type, without a first-candidate href');
+$ok(strpos($lazy($page('', '<picture>' . $src . $src . $img . '</picture>')), 'as="image"') === false, 'multiple sources use native selection');
+$o = $lazy($page('', '<div style="background-image:url(/1.png)"></div><div style="background-image:url(/2.png)"></div>'
+    . '<section style="color:red;background-image:url(&quot;/3.png?a=1&amp;b=2&quot;)"></section>'
+    . '<div style="background-image:url(&quot;/4.png)"></div>'));
+$ok(strpos($o, 'data-openspeed-bg="/3.png?a=1&amp;b=2" style="color:red;"') !== false && strpos($o, 'url(&quot;/4.png)') !== false,
+    'backgrounds decode quotes once and preserve ambiguous CSS');
+$dense = $page('', '<img src="/banner.jpg"><div' . str_repeat(' a', 257) . '></div>');
+$ok(OpenSpeed::optimize_html($dense) === $dense, 'too many attributes returns the entire original page');
 
 // ---- Missing image dimensions ----
 @mkdir("$root/t/i", 0777, true);
@@ -193,7 +242,7 @@ $ok(strpos($o, '<img fetchpriority="high" width="800" height="600" src="/t/i/a.p
 // ---- Measured backgrounds ----
 $addr = $m('background_address');
 $mb = $m('measured_backgrounds');
-$ok($addr('/a%20b.jpg?x=1&amp;y=2') === '/a b.jpg?x=1&y=2' && $addr('https://site.test/i/a.jpg') === '/i/a.jpg' && $addr(' /i/a.jpg ') === '/i/a.jpg' && $addr('/i/a.jpg?') === '/i/a.jpg'
+$ok($addr('/a%20b.jpg?x=1&y=2') === '/a b.jpg?x=1&y=2' && $addr('https://site.test/i/a.jpg') === '/i/a.jpg' && $addr(' /i/a.jpg ') === '/i/a.jpg' && $addr('/i/a.jpg?') === '/i/a.jpg'
     && $addr('//other.test/a.jpg') === null && $addr('https://other.test/a.jpg') === null && $addr('i/a.jpg') === null && $addr('/i/../a.jpg') === null && $addr('javascript:/a.jpg') === null,
     'backgrounds: address as the generator writes it (decoded path + query); other site, relative and ".." not');
 $c = $page('', '<div class="a" style="height:1px;background-image:url(/i/a.jpg)">a</div><section style="background-image: url(\'/i/b.jpg\');color:red">b</section>'
@@ -234,6 +283,24 @@ $ok(preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $o, $mk) && json
 unset($_GET['openspeed-nocritical']);
 @unlink($cf);
 
+$marker = function ($html, $options) use ($m) {
+    $_GET['openspeed-nocritical'] = '1';
+    $out = $m('critical')($html, $options);
+    unset($_GET['openspeed-nocritical']);
+    return preg_match('#<!--openspeed-critical ([A-Za-z0-9+/=]+)-->#', $out, $x) ? json_decode(base64_decode($x[1]), true) : [];
+};
+$_SERVER['REQUEST_URI'] = '/inline/';
+$inline = $page('<style>body{margin:0}</style>', '<div style="background-image:url(/a.png)"></div><div style="background-image:url(/b.png?a=1&amp;b=2)"></div>');
+$options = ['measured_backgrounds' => 1, 'lazyload' => 1];
+$mk = $marker($inline, $options);
+$cf = $m('critical_file')('/inline/');
+file_put_contents($cf, json_encode(['version' => 2, 'path' => '/inline/', 'assets_version' => 1, 'origins_only' => true, 'signature' => $mk['signature'], 'backgrounds' => ['/b.png?a=1&b=2']]));
+$o = $critical($inline, $options);
+$other = str_replace('margin:0', 'margin:1px', $inline);
+$ok(!empty($mk['measure_backgrounds']) && strpos($o, 'data-openspeed-bg="/a.png"') !== false && strpos($o, 'url(/b.png?a=1&amp;b=2)') !== false
+    && $critical($other, $options) === $other, 'no eligible sheet, only a signed measurement may defer the first backgrounds');
+@unlink($cf);
+
 // ---- Used CSS ----
 $_SERVER['REQUEST_URI'] = '/used/';
 $pu = $page('<link id="s1" rel="stylesheet" href="/t/css/a.css" data-href="/x.css"><link id="s2" rel="stylesheet" href="/t/css/b.css">', '<p class="a">x</p>');
@@ -242,8 +309,18 @@ $cf = $m('critical_file')('/used/');
 @mkdir(OPENSPEED_DATA_DIR . '/critical/used', 0777, true);
 $h1 = str_repeat('a', 32);
 file_put_contents(OPENSPEED_DATA_DIR . "/critical/used/$h1.css", '.a{height:1px}');
-$put = function ($used) use (&$pu, $cf, $sig) { return file_put_contents($cf, json_encode(['version' => 2, 'path' => '/used/', 'signature' => $sig($pu), 'fonts' => [], 'backgrounds' => [],
-    'sheets' => [['href' => '/t/css/a.css', 'css' => '.a{color:red}'], ['href' => '/t/css/b.css', 'css' => '']], 'used_version' => 2, 'used' => $used])); };
+$usedOptions = ['critical_css' => 1, 'used_css' => 1];
+$usedSignature = fn($html) => $marker($html, $usedOptions)['signature'];
+$delayed = $delay($page($A, '<script>init("state-a")</script>'));
+file_put_contents("$root/t/f/code.js", 'init("state-b")');
+$local = $marker($delay($page($A, '<script src=/t/f/code.js></script>')), $usedOptions);
+$external = $marker($delay($page($A, '<script src="https://elsewhere.test/code.js"></script>')), $usedOptions);
+$ok($usedSignature($delayed) !== $usedSignature(str_replace('state-a', 'state-b', $delayed))
+    && $usedSignature($delayed) !== $sig($delayed) && $local['used_scripts'] === ['/t/f/code.js']
+    && $local['used_hashes'] === [hash_file('sha256', ABSPATH . 't/f/code.js')] && !isset($external['used']),
+    'used CSS signs delayed inline code and local files, rejects external dependencies');
+$put = function ($used) use (&$pu, $cf, $usedSignature) { return file_put_contents($cf, json_encode(['version' => 2, 'path' => '/used/', 'signature' => $usedSignature($pu), 'fonts' => [], 'backgrounds' => [],
+    'sheets' => [['href' => '/t/css/a.css', 'css' => '.a{color:red}'], ['href' => '/t/css/b.css', 'css' => '']], 'assets_version' => 1, 'used_version' => 2, 'used' => $used])); };
 $put([$h1, str_repeat('b', 32)]);
 $o = $critical($pu, ['critical_css' => 1, 'used_css' => 1]);
 $ok(strpos($o, '<link id="s1" rel="stylesheet" href="/openspeed-used/' . $h1 . '.css" data-href="/x.css" media="print"') !== false
@@ -349,5 +426,11 @@ array_map('unlink', glob("$root/t/*/*"));
 @rmdir("$root/t/i");
 @rmdir("$root/t");
 @rmdir($root);
+if ($emitMenu) {
+    $report = ob_get_clean();
+    if ($fails) { fwrite(STDERR, $report); exit(1); }
+    echo $menuFixture;
+    exit(0);
+}
 echo "failures: $fails\n";
 exit($fails ? 1 : 0);

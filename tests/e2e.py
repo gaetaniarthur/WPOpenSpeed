@@ -342,6 +342,17 @@ ok(js1 and st3 == 200 and "hello" in body3 and len(body3.strip()) < 70, f"and th
 ok(Session().req("/openspeed-min/../manifest/manifest.json")[0] in (400, 403, 404) and Session().req("/openspeed-min/x.php")[0] == 404, "manifest and non-CSS/JS paths are never served")
 st, _, p = adm.req(PANEL)
 ok("Minified CSS and JS" in p and re.search(r"Up to date:\s*<span class=\"ls-ok\">\d+ of \d+", p) is not None, "panel shows the copies")
+# Simulate interrupted writes and same-size corruption without touching the source.
+if css1:
+    target = "/var/lib/wp-openspeed/public/" + css1.split("?")[0].split("/openspeed-min/")[1]
+    for empty, command in [(True, ': > "$1"'), (False, 'tr "1" "9" < "$1" > "$1.bad" && mv "$1.bad" "$1"')]:
+        r = tools("sh", "-c", command, "sh", target)
+        ok(r.returncode == 0 and Session().req(css1)[2].strip() != "body{color:#111}", "copy corruption control")
+        if empty:
+            body = Session().req("/?size=check")[2]
+            ok(copy_in(body, "css") is None and "openspeed-min-test/css/site.css?ver=1" in body, "truncated copy falls back to the original")
+        r = tools("bash", "/opt/repo/server/bin/wp-openspeed-minify", "generate")
+        ok(r.returncode == 0 and Session().req(css1)[2].strip() == "body{color:#111}", "repaired copy matches original minified bytes")
 # Change -> panel button -> preload: the SAME cached page moves to the new copy; the old copy keeps its bytes.
 theme_css("two", "222222")
 st, h, _ = adm.req(link(adm.req(PANEL)[2], "minify"))
@@ -374,7 +385,7 @@ ok(r.returncode == 0, "back to server mode")
 save(minify_css=None, minify_js=None)
 preload("if-requested")
 st, c, b = get("/")
-ok(copy_in(b, "css") is None and Session().req(css3)[0] == 200, "minification off: originals again; old copies still served")
+ok(copy_in(b, "css") is None and css3 and Session().req(css3)[0] == 200, "minification off: originals again; old copies still served")
 wp("theme", "activate", previous_theme)
 dc("sh", "-c", f"rm -rf {T}")
 
@@ -544,7 +555,7 @@ ok(marker(b).get("used") is True, "the marker asks the generator for the used CS
 rc, out = preload("if-requested")
 home = next((json.loads(x) for x in tools("sh", "-c", f"for f in {CRIT}/pages/*.json; do cat $f; echo; done").stdout.splitlines() if x.strip() and '"path":"/"' in x), {})
 used = home.get("used") or []
-ok(len(used) == 1 and re.fullmatch(r"[0-9a-f]{32}", used[0] or "") is not None, f"generator: a used CSS file per sheet ({used}; {out[-160:]})")
+ok(bool(home.get("base_signature")) and len(used) == 1 and re.fullmatch(r"[0-9a-f]{32}", used[0] or "") is not None, f"generator: a used CSS file per sheet ({used}; {out[-160:]})")
 st, c, b = get("/?used=1")
 m = re.search(r"<link[^>]*href=\"(/openspeed-used/[0-9a-f]{32}\.css)\"[^>]*data-openspeed-critical-sheet>", b)
 ok(m is not None and "<noscript><link rel='stylesheet' id='t-css' href='http://localhost:8090/wp-content/themes/openspeed-critical-test/css/site.css" in b,

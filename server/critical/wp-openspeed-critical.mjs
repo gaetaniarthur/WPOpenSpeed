@@ -21,6 +21,8 @@
 // nginx serves it at /openspeed-used/. A file no page cites is removed after 48 h (a cached page may still cite it).
 import puppeteer from 'puppeteer-core';
 import postcss from 'postcss';
+import valueParser from 'postcss-value-parser';
+import { SaxesParser } from 'saxes';
 import { transformSync } from 'esbuild';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
@@ -66,10 +68,15 @@ const unverifiable = [];
 const errors = [];
 const log = m => console.error(`wp-openspeed-critical: ${m}`);
 
-// ---------- Network: everything of the site comes from nginx (Host and scheme of the public address), once per run ----------
+// ---------- Network: everything of the site comes from nginx (Host and scheme of the public address), bounded cache for shared assets ----------
 // node:http and not fetch: Node's fetch drops the Host header (forbidden by the spec), and WordPress would redirect
 // to the canonical domain.
+// Leave 15% of the container timeout for the last page, closing Chromium and cleanup.
+const deadline = Date.now() + Number(process.env.CRITICAL_TIMEOUT || 2400) * 850;
+const batchSize = Number(process.env.CRITICAL_BATCH_SIZE || 0);
 const memo = new Map();
+let memoBytes = 0;
+const CACHE_BYTES = 64 * 1024 * 1024;
 function request(path) {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: ORIGIN.hostname, port: ORIGIN.port || 80, path, timeout: 30000,
@@ -85,7 +92,7 @@ function request(path) {
   });
 }
 // Requests with a query string go to PHP, and nginx setups often rate limit them (429). At most one such request every
-// QUERY_PAUSE_MS, and 429/502/503/504 or a network error are retried (up to 4 times, honoring Retry-After). Still
+// QUERY_PAUSE_MS, and 429/5xx or a network error are retried (up to 4 times, honoring Retry-After). Still
 // failing, the failure is marked transient: an existing critical file is then kept (see below).
 const QUERY_PAUSE_MS = Number(process.env.OPENSPEED_QUERY_PAUSE_MS || 700);
 let lastQuery = 0;
@@ -99,7 +106,8 @@ async function paced(path) {
       lastQuery = Date.now();
     }
     try { r = await request(path); } catch (e) { r = { status: 0, error: String(e?.message || e) }; }
-    if (![0, 429, 502, 503, 504].includes(r.status)) return r;
+    if (r.status && r.status !== 429 && r.status < 500) return r;
+    if (attempt === 4) break;
     await sleep(Math.min(30000, Math.max((r.retry || 0) * 1000, 2000 * attempt)));
   }
   r.transient = true;
@@ -108,33 +116,91 @@ async function paced(path) {
 function fromSite(url) {
   const u = new URL(url);
   if (u.origin !== SITE.origin) return Promise.resolve(null);
-  if (!memo.has(u.href)) memo.set(u.href, paced(u.pathname + u.search));
-  return memo.get(u.href);
+  const path = u.pathname + u.search;
+  // Don't keep page HTML or inventories alive between pages. Share in-flight asset requests.
+  if (u.searchParams.has(PARAM.split('=')[0])) return paced(path);
+  if (memo.has(u.href)) return memo.get(u.href).pending;
+  const entry = { bytes: 0, pending: paced(path) };
+  memo.set(u.href, entry);
+  entry.pending.then(r => {
+    entry.bytes = r.body?.length || 0;
+    if (memo.get(u.href) !== entry) return;
+    if (r.status !== 200 || /^text\/html\b/i.test(r.type)) { memo.delete(u.href); return; }
+    memoBytes += entry.bytes;
+    while (memo.size > 256 || memoBytes > CACHE_BYTES) {
+      const key = memo.keys().next().value;
+      memoBytes -= memo.get(key).bytes;
+      memo.delete(key);
+    }
+  });
+  return entry.pending;
+}
+
+// A well-formed empty sitemap is valid. A bad or missing child invalidates the whole inventory.
+// Read only direct page locs, never image:loc, video:loc or unrelated extensions.
+function parseMap(xml) {
+  const parser = new SaxesParser({ xmlns: true });
+  const urls = [];
+  let root, ns, depth = 0, loc = null, inLoc = false;
+  const invalid = () => { throw new Error('invalid sitemap XML'); };
+  parser.on('doctype', invalid);
+  parser.on('error', invalid);
+  parser.on('opentag', tag => {
+    depth++;
+    if (depth === 1) {
+      root = tag.local;
+      ns = tag.uri;
+      if (!['urlset', 'sitemapindex'].includes(root) || (ns && !/^https?:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9$/.test(ns))) invalid();
+    } else if (depth === 2) {
+      if (tag.uri !== ns || tag.local !== (root === 'urlset' ? 'url' : 'sitemap')) invalid();
+      loc = null;
+    } else if (depth === 3 && tag.uri === ns && tag.local === 'loc') {
+      if (loc !== null) invalid();
+      loc = '';
+      inLoc = true;
+    } else if (inLoc) invalid();
+  });
+  const append = t => {
+    if (inLoc) loc += t;
+    else if (depth <= 2 && t.trim()) invalid();
+  };
+  parser.on('text', append);
+  parser.on('cdata', append);
+  parser.on('closetag', () => {
+    if (depth === 3) inLoc = false;
+    if (depth === 2) {
+      if (!loc?.trim() || /\s/.test(loc.trim())) invalid();
+      const url = new URL(loc.trim());
+      if (!/^https?:$/.test(url.protocol) || url.host !== SITE.host || url.username || url.password) invalid();
+      urls.push(url);
+    }
+    depth--;
+  });
+  parser.write(xml).close();
+  return { root, urls };
 }
 
 async function pageList() {
   if (arg.page.length) return arg.page;
-  const locs = async path => {
-    // With the parameter: outside the nginx cache (a cached sitemap may predate a new page).
-    const r = await fromSite(new URL(`${path}?${PARAM}`, SITE).href);
-    // Like the preload job: 301 (WordPress redirects sitemap_index.xml to wp-sitemap.xml), 404 and 410 = no sitemap here.
-    if (!r || [301, 404, 410].includes(r.status)) return null;
-    if (r.status !== 200) throw new Error(`sitemap ${path}: HTTP ${r.status || r.error}`);
-    return [...r.body.toString('utf8').matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)].map(m => m[1].replace(/&amp;/g, '&'));
+  const load = async (url, optional = false) => {
+    url.protocol = SITE.protocol;
+    url.searchParams.set(...PARAM.split('='));
+    const r = await fromSite(url.href);
+    if (optional && [301, 404, 410].includes(r?.status)) return null;
+    if (r?.status !== 200) throw new Error(`sitemap ${url.pathname}: HTTP ${r?.status || r?.error}`);
+    return parseMap(new TextDecoder('utf-8', { fatal: true }).decode(r.body));
   };
-  const all = ['/'];
-  let index = await locs('/sitemap_index.xml');
-  if (index === null) index = await locs('/wp-sitemap.xml');
-  for (const sm of index || []) {
-    // The same host is enough: the sitemap may say http:// behind a proxy that terminates TLS.
-    const s = new URL(sm);
-    if (s.host !== SITE.host) continue;
-    for (const p of (await locs(s.pathname)) || []) {
-      const u = new URL(p);
-      if (u.host === SITE.host && !u.search && !/\.(jpe?g|png|webp|gif|avif|svg|pdf|xml|kml)$/i.test(u.pathname)) all.push(u.pathname);
+  const all = new Set(['/']);
+  function collect(map) {
+    if (map.root !== 'urlset') throw new Error('expected a sitemap urlset');
+    for (const u of map.urls) {
+      if (!u.search && !/\.(jpe?g|png|webp|gif|avif|svg|pdf|xml|kml)$/i.test(u.pathname)) all.add(u.pathname);
     }
   }
-  return [...new Set(all)];
+  const index = await load(new URL('/sitemap_index.xml', SITE), true) ?? await load(new URL('/wp-sitemap.xml', SITE));
+  if (index.root === 'urlset') collect(index);
+  else for (const child of index.urls) collect(await load(child));
+  return [...all];
 }
 
 const fileOf = path => `${createHash('sha256').update(path).digest('hex').slice(0, 32)}.json`;
@@ -172,12 +238,47 @@ function forTest(sel) {
 }
 const inKeyframes = r => r.parent?.type === 'atrule' && /keyframes$/i.test(r.parent.name);
 // A relative url() is made root-relative (the <style> lives in the HTML, in another folder).
-function absolute(value, base) {
-  return value.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (t, q, u) => {
-    if (/^(data:|https?:|\/|#|about:|blob:)/i.test(u.trim())) return t;
-    const x = new URL(u.trim(), base);
-    return `url(${q}${x.pathname}${x.search}${x.hash}${q})`;
+function absolute(value, base, isImport = false, paths = null) {
+  const tree = valueParser(value);
+  const invalid = () => { throw new Error('invalid CSS URL'); };
+  function resolve(node) {
+    if (node.unclosed) invalid();
+    // Decode CSS escapes before resolving paths, including escaped spaces and parentheses.
+    const raw = node.value.replace(/\\(?:([a-f0-9]{1,6})\s?|\r?\n|(.))/gi,
+      (_, hex, ch) => hex ? String.fromCodePoint(parseInt(hex, 16)) : ch || '').trim();
+    if (!raw || /^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(raw)) {
+      if (paths && raw) paths.push(new URL(raw, base).pathname);
+      return;
+    }
+    const u = new URL(raw, base);
+    if (paths) paths.push(u.pathname);
+    if (u.origin !== new URL(base).origin || u.pathname.startsWith('//')) invalid();
+    const target = u.pathname + u.search + u.hash;
+    if (node.type === 'word' && /[()'"\s]/.test(target)) { node.type = 'string'; node.quote = '"'; }
+    node.value = target.replace(/\\/g, '\\\\').replaceAll(node.quote || '"', '\\' + (node.quote || '"'));
+  }
+  if (isImport) {
+    const first = tree.nodes.find(n => !['space', 'comment'].includes(n.type));
+    if (first?.type === 'string') resolve(first);
+  }
+  tree.walk(n => {
+    if (n.type !== 'function') return;
+    if (/^url$/i.test(n.value)) {
+      if (n.unclosed) invalid();
+      if (!n.nodes.length) return false;
+      // The parser tokenizes uppercase URL(...) differently for unquoted paths.
+      if (n.nodes.length > 1 && n.nodes.every(x => ['word', 'div'].includes(x.type))) {
+        n.nodes = [{ type: 'word', value: valueParser.stringify(n.nodes) }];
+      }
+      if (n.nodes.length !== 1 || !['string', 'word'].includes(n.nodes[0].type)) invalid();
+      resolve(n.nodes[0]);
+      return false;
+    }
+    if (/^(?:-webkit-)?image-set$/i.test(n.value)) {
+      for (const child of n.nodes) if (child.type === 'string') resolve(child);
+    }
   });
+  return tree.toString();
 }
 
 function criticalOf(sheet, matched, selectors, fonts) {
@@ -192,15 +293,15 @@ function criticalOf(sheet, matched, selectors, fonts) {
   r.walkAtRules(a => {
     // @font-face: only the faces whose file the browser downloaded while building the page.
     if (/^font-face$/i.test(a.name)) {
-      let src = ''; a.walkDecls('src', d => { src += d.value; });
-      const urls = [...src.matchAll(/url\(\s*['"]?([^'")]+)/gi)].map(x => { try { return new URL(x[1], sheet.base).pathname; } catch { return ''; } });
+      const urls = [];
+      a.walkDecls('src', d => { absolute(d.value, sheet.base, false, urls); });
       if (!urls.some(u => fonts.has(u))) a.remove();
     } else if (/keyframes$/i.test(a.name)) { if (!cited(a.params)) a.remove(); }
     else if (/^(charset|import)$/i.test(a.name)) a.remove();   // @import in the middle of a <style> does not apply
   });
   let changed = true;
   while (changed) { changed = false; r.walkAtRules(a => { if (a.nodes && a.nodes.length === 0) { a.remove(); changed = true; } }); }
-  r.walkDecls(d => { if (/url\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
+  r.walkDecls(d => { if (/(?:url|image-set)\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
   let css = r.toString().trim();
   if (!css) return '';
   css = transformSync(css, { loader: 'css', minify: true, target: TARGET, logLevel: 'silent', charset: 'utf8' }).code.trim();
@@ -256,12 +357,12 @@ function finishUsed(sheet, r, citedValues) {
     if (/^font-face$/i.test(a.name)) { let fam = ''; a.walkDecls('font-family', d => { fam = d.value; }); if (fam && !cited(fam)) a.remove(); }
     else if (/keyframes$/i.test(a.name)) { if (!cited(a.params)) a.remove(); }
     else if (/^charset$/i.test(a.name)) a.remove();
-    else if (/^import$/i.test(a.name)) a.params = absolute(a.params, sheet.base);
+    else if (/^import$/i.test(a.name)) a.params = absolute(a.params, sheet.base, true);
   });
   // Even an empty named layer establishes cascade order.
   let changed = true;
   while (changed) { changed = false; r.walkAtRules(a => { if (a.nodes && a.nodes.length === 0 && !/^layer$/i.test(a.name)) { a.remove(); changed = true; } }); }
-  r.walkDecls(d => { if (/url\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
+  r.walkDecls(d => { if (/(?:url|image-set)\(/i.test(d.value)) d.value = absolute(d.value, sheet.base); });
   // Not minified again: the rules stay as they are in the sheet (esbuild would rewrite custom property values, 0.3s -> .3s).
   const css = r.toString().trim();
   return css.length > MAX_USED ? null : css;
@@ -555,7 +656,8 @@ async function processPage(path) {
     return;
   }
   if (mk.path !== path || !/^[0-9a-f]{32}$/.test(mk.signature || '') || !Array.isArray(mk.sheets) || !Number.isInteger(mk.delayed)) throw new Error('invalid marker');
-  if (!mk.sheets.length && mk.preconnect !== true) { remove(file); st.no_sheets++; return; }
+  const backgroundsOnly = !mk.sheets.length && mk.measure_backgrounds === true && mk.state === 'on';
+  if (!mk.sheets.length && !backgroundsOnly && mk.preconnect !== true) { remove(file); st.no_sheets++; return; }
   const current = readJson(file);
   async function writeOriginsOnly() {
     const result = await measure(html, path, null, null, mk.delayed, null, true);
@@ -563,22 +665,24 @@ async function processPage(path) {
       origins_only: true, origins_version: 2, origins: result.origins });
     st.built++;
   }
-  if (mk.preconnect === true && (mk.origins_only === true || mk.state === 'unverifiable' || !mk.sheets.length)) {
+  if (!backgroundsOnly && mk.preconnect === true && (mk.origins_only === true || mk.state === 'unverifiable' || !mk.sheets.length)) {
     if (!arg.force && current?.version === VERSION && current.path === path && current.signature === mk.signature
       && current.origins_version === 2 && Array.isArray(current.origins)) { st.kept++; return; }
     await writeOriginsOnly();
     return;
   }
   // Used CSS asked for: a file without "used", or whose used CSS is gone from disk, is rebuilt too.
-  const withUsed = mk.used === true;
+  const withUsed = mk.used === true && Array.isArray(mk.scripts) && Array.isArray(mk.used_scripts)
+    && Array.isArray(mk.used_hashes) && mk.used_hashes.length === mk.used_scripts.length;
   if (withUsed && usedStats.used_before === undefined) Object.assign(usedStats, { used_before: 0, used_after: 0, used_removed: 0 });
   // "Always keep" (selector parts from the panel): when it changes, the file is rebuilt.
   const keepParts = withUsed && Array.isArray(mk.keep) ? mk.keep.filter(x => typeof x === 'string' && x !== '' && x.length <= 100).slice(0, 50) : [];
-  const usedOk = !withUsed || (current?.used_version === USED_VERSION
+  const usedOk = !withUsed ? !current?.used : (current?.used_version === USED_VERSION
+    && current.base_signature === mk.base_signature
     && JSON.stringify(current?.used_keep ?? null) === JSON.stringify(keepParts)
     && Array.isArray(current.used) && current.used.length === mk.sheets.length
     && current.used.every(h => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h) && existsSync(`${USED_DIR}/${h}.css`))));
-  if (!arg.force && current?.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk
+  if (!arg.force && current?.assets_version === 1 && current.version === VERSION && current.signature === mk.signature && current.path === path && Array.isArray(current.fonts) && Array.isArray(current.backgrounds) && usedOk
     && (mk.preconnect !== true || (current.origins_version === 2 && Array.isArray(current.origins)))) { st.kept++; return; }
 
   // Sheets: the text comes from nginx (the same file a visitor downloads).
@@ -613,20 +717,25 @@ async function processPage(path) {
   const out = sheets.map(s => ({ href: s.href, css: criticalOf(s, m.matched, selectors, m.fonts) }));
   const total = out.reduce((n, s) => n + s.css.length, 0);
   if (total > MAX_CSS) throw new Error(`critical CSS of ${Math.round(total / 1024)} KB (limit ${MAX_CSS / 1024} KB)`);
-  const extra = {};
+  const extra = { assets_version: 1 };
+  if (backgroundsOnly) extra.origins_only = true;
   // Third-party origins for the preconnect (only with the option on).
   if (mk.preconnect === true) { extra.origins_version = 2; extra.origins = m.origins; }
+  // The plugin identified local scripts, including delayed ones. An incomplete scan keeps
+  // the full sheets and leaves "used" absent so the next run tries again.
+  let text = html;
   if (withUsed) {
-    // Where to look for classes added by JavaScript: the HTML (inline scripts) and the site's scripts it cites
-    // (delayed ones included, which have not run yet: data-openspeed-src).
-    let text = html;
-    for (const s of html.matchAll(/<script\b[^>]*?\s(?:data-openspeed-)?src\s*=\s*["']([^"']+)["']/gi)) {
-      if (text.length > MAX_JS) break;
-      let u; try { u = new URL(s[1].replace(/&#0?38;|&amp;/g, '&'), new URL(path, SITE)); } catch { continue; }
-      if (u.origin !== SITE.origin) continue;
-      const c = await fromSite(u.href);
-      if (c && c.status === 200) text += '\n' + c.body.toString('utf8');
+    let bytes = r.body.length;
+    const hashes = new Map(mk.used_scripts.map((href, i) => [href, mk.used_hashes[i]]));
+    for (const href of new Set([...mk.scripts, ...mk.used_scripts])) {
+      const c = await fromSite(new URL(href, new URL(path, SITE)).href);
+      if (c?.status !== 200 || bytes + c.body.length > MAX_JS
+          || (hashes.has(href) && hashes.get(href) !== createHash('sha256').update(c.body).digest('hex'))) { text = null; break; }
+      bytes += c.body.length;
+      text += '\n' + c.body.toString('utf8');
     }
+  }
+  if (withUsed && text !== null) {
     const reduced = sheets.map(sh => usedRules(sh, m.used, usedSelectors, text, keepParts));
     // Cited by any sheet of the page or by the HTML (inline <style> and style="...": the whole HTML, to be safe).
     const citedValues = [text.toLowerCase()];
@@ -647,6 +756,7 @@ async function processPage(path) {
       usedStats.used_before += sh.size; usedStats.used_after += css.length;
       return writeUsed(css);
     });
+    if (/^[0-9a-f]{32}$/.test(mk.base_signature || '')) extra.base_signature = mk.base_signature;
     extra.used_version = USED_VERSION;
     extra.used_keep = keepParts;
   }
@@ -659,10 +769,38 @@ try {
   pages = await pageList();
 } catch (e) {
   await browser.close();
-  die(`page list: ${e.message}`);
+  const message = `page list: ${e.message}`;
+  write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(),
+    complete: false, ...st, failures: 1, errors: [message] });
+  die(message);
 }
 st.pages = pages.length;
-for (const p of pages) {
+// Resume only the same ordered inventory, mode and generator version. A one-page run never
+// moves the cursor or authorizes garbage collection. Persist failures across batches too.
+const full = !arg.page.length;
+const cursor = `${arg.out}/resume.json`;
+const generation = createHash('sha256').update(JSON.stringify([SITE.href, VERSION, process.env.CRITICAL_GENERATION, arg.force, pages])).digest('hex');
+const previous = full && readJson(cursor);
+let next = 0;
+if (previous?.generation === generation && Number.isSafeInteger(previous.next) && previous.next > 0
+    && previous.next < pages.length && Number.isSafeInteger(previous.stats?.failures)
+    && Array.isArray(previous.errors) && Array.isArray(previous.unverifiable)) {
+  next = previous.next;
+  Object.assign(st, previous.stats);
+  Object.assign(usedStats, previous.usedStats);
+  errors.push(...previous.errors);
+  unverifiable.push(...previous.unverifiable);
+}
+const start = next;
+function checkpoint() {
+  write(cursor, { generation, next, stats: st, usedStats, errors: errors.slice(0, 20), unverifiable: unverifiable.slice(0, 20) });
+}
+for (; next < pages.length; next++) {
+  if (full && next > start) {
+    if (Date.now() >= deadline || (batchSize > 0 && next - start >= batchSize)) { checkpoint(); break; }
+    if ((next - start) % 10 === 0) checkpoint();
+  }
+  const p = pages[next];
   if (!p.startsWith('/') || p.includes('..')) { st.failures++; errors.push(`${p}: invalid path`); continue; }
   try { await processPage(p); }
   catch (e) {
@@ -673,17 +811,19 @@ for (const p of pages) {
   }
 }
 await browser.close();
+const partial = next < pages.length;
+const complete = full && !partial && !st.failures;
 
 // Full run (from the sitemap): removes the critical CSS of pages that left the sitemap. The critical CSS is embedded in
 // the HTML, so no cached page depends on the file.
-if (!arg.page.length) {
+if (complete) {
   const valid = new Set(pages.map(fileOf));
   for (const f of readdirSync(PAGES_DIR)) {
     if (f.endsWith('.tmp') || (f.endsWith('.json') && !valid.has(f))) { remove(`${PAGES_DIR}/${f}`); if (f.endsWith('.json')) st.removed++; }
   }
 }
 // Used CSS no page cites, older than 48 h (a cached page may still cite the previous one).
-if (!arg.page.length && existsSync(USED_DIR)) {
+if (complete && existsSync(USED_DIR)) {
   const cited = new Set();
   for (const f of readdirSync(PAGES_DIR)) {
     if (!f.endsWith('.json')) continue;
@@ -706,10 +846,11 @@ if (!arg.page.length && existsSync(USED_DIR)) {
     }
   }
 }
-write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(), complete: !arg.page.length, ...st, ...usedStats, errors: errors.slice(0, 20), unverifiable_pages: unverifiable.slice(0, 20) });
+write(`${arg.out}/summary.json`, { version: VERSION, generated: new Date().toISOString(), complete, remaining: pages.length - next, ...st, ...usedStats, errors: errors.slice(0, 20), unverifiable_pages: unverifiable.slice(0, 20) });
+if (full && !partial) remove(cursor);
 for (const e of errors.slice(0, 20)) log(`failed: ${e}`);
 console.log(`wp-openspeed-critical: ${st.pages} pages: ${st.built} built, ${st.kept} kept, ${st.off} off, ${st.excluded} excluded, ${st.unverifiable} unverifiable, ${st.no_sheets} without sheets, ${st.failures} failed, ${st.removed} removed; ${Math.round(st.bytes / 1024)} KB written`
   + (usedStats.used_before ? `; used CSS: ${Math.round(usedStats.used_before / 1024)} -> ${Math.round(usedStats.used_after / 1024)} KB` : ''));
 // Any failed page fails the run (exit 3, partial; 1 when none worked). The good pages are already written; the caller
 // records the failure and retries.
-process.exit(!st.failures ? 0 : st.failures === st.pages ? 1 : 3);
+process.exit(partial ? 4 : !st.failures ? 0 : st.failures === st.pages ? 1 : 3);
